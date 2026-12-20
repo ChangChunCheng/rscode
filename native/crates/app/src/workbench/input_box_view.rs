@@ -987,14 +987,51 @@ impl Workbench {
         Some(UTF16Selection { range: anchor.min(head)..anchor.max(head), reversed: head < anchor })
     }
 
+    /// Where the UTF-16 `range` of `id` last painted in window coordinates, so the IME's candidate window follows it.
+    pub(super) fn input_bounds_for_range(&self, id: InputId, range: Range<usize>) -> Option<gpui::Bounds<Pixels>> {
+        let input = self.input_box(id)?;
+        let view = self.input_view(id);
+        let text = view.text.borrow();
+        if text.line_height <= 0. {
+            return None;
+        }
+        let (start_utf16, end_utf16) = (range.start.min(range.end), range.start.max(range.end));
+        let start_char = utf16_to_chars(&input.value, start_utf16);
+        let end_char = utf16_to_chars(&input.value, end_utf16);
+        let start_row_end = (start_char == end_char).then_some(view.row_end).flatten();
+        let (start_row, start_line, start_byte) = text.line_of(start_char, start_row_end)?;
+        let start_x = shaped_x_for_byte(start_line, &start_line.text, start_byte);
+        let width = if end_char > start_char {
+            let end_x = match text.line_of(end_char, Some(end_char)) {
+                Some((end_row, end_line, end_byte)) if end_row == start_row => shaped_x_for_byte(end_line, &end_line.text, end_byte),
+                _ => shaped_x_for_byte(start_line, &start_line.text, start_line.text.len()),
+            };
+            (end_x - start_x).max(1.)
+        } else {
+            1.
+        };
+        let x = text.left - text.scroll + start_x;
+        let y = text.top + start_row as f32 * text.line_height;
+        Some(gpui::Bounds::new(point(px(x), px(y)), size(px(width), px(text.line_height))))
+    }
+
     /// Typed text and IME composition; marked text replaces the previous marked text and stays marked.
-    pub(super) fn input_replace(&mut self, id: InputId, range: Option<Range<usize>>, text: &str, mark: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn input_replace(&mut self, id: InputId, range: Option<Range<usize>>, text: &str, new_selected_range: Option<Range<usize>>, mark: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(input) = self.input_box(id) else { return };
         let range = range.or(self.input_view(id).marked.clone()).map(|range| utf16_to_chars(&input.value, range.start)..utf16_to_chars(&input.value, range.end));
-        let start = range.as_ref().map_or(input.selected_range().start, |range| range.start);
+        let start = range.as_ref().map_or(input.selected_range().start, |range| range.start.min(range.end));
         let start_utf16 = chars_to_utf16(&input.value, start);
         self.input_view_mut(id).marked = (mark && !text.is_empty()).then(|| start_utf16..start_utf16 + text.encode_utf16().count());
-        self.edit_input_box(id, window, cx, |input| input.insert(range, text));
+        let selected = new_selected_range.map(|selected| {
+            let (sel_start, sel_end) = (selected.start.min(selected.end), selected.start.max(selected.end));
+            start + utf16_to_chars(text, sel_start)..start + utf16_to_chars(text, sel_end)
+        });
+        self.edit_input_box(id, window, cx, |input| {
+            input.insert(range, text);
+            if let Some(selected) = selected {
+                input.select(selected.start, selected.end);
+            }
+        });
     }
 
     /// The input element: the value (or placeholder) with its selection, marked text and caret.
@@ -1341,4 +1378,129 @@ pub fn utf16_to_chars(text: &str, offset: usize) -> usize {
 
 pub fn chars_to_utf16(text: &str, chars: usize) -> usize {
     text.chars().take(chars).map(char::len_utf16).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use gpui::{Bounds, EntityInputHandler, TestAppContext, px, size};
+    use serde_json::json;
+
+    use super::*;
+
+    fn workbench_with_find<'a>(cx: &'a mut TestAppContext) -> (gpui::Entity<Workbench>, &'a mut gpui::VisualTestContext) {
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+        let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+        let (workbench, cx) = cx.add_window_view(|window, cx| {
+            let mut workbench = Workbench::new(theme, app_root, None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx);
+            workbench.open_untitled(None, window, cx);
+            workbench
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_resize(size(px(1024.), px(768.)));
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("actions.find", vec![], window, cx)));
+        cx.run_until_parked();
+        (workbench, cx)
+    }
+
+    #[gpui::test]
+    fn input_box_bounds_follow_single_line_cjk_and_horizontal_scroll(cx: &mut TestAppContext) {
+        let (workbench, cx) = workbench_with_find(cx);
+        workbench.update_in(cx, |workbench, window, cx| {
+            assert_eq!(workbench.focused_input(window), Some(InputId::Find));
+            workbench.replace_text_in_range(None, "a中文b", window, cx);
+        });
+        cx.run_until_parked();
+        let bounds = |range: Range<usize>, cx: &mut gpui::VisualTestContext| {
+            workbench.update_in(cx, |workbench, window, cx| workbench.bounds_for_range(range, Bounds::default(), window, cx)).expect("input bounds")
+        };
+        let (a, zhong, wen, b, caret_mid, all) = (bounds(0..1, cx), bounds(1..2, cx), bounds(2..3, cx), bounds(3..4, cx), bounds(2..2, cx), bounds(0..4, cx));
+        let close = |x: Pixels, y: Pixels| (f32::from(x) - f32::from(y)).abs() < 0.1;
+        assert!(a.size.width > px(0.) && zhong.size.width > px(0.) && a.size.height > px(0.));
+        assert!(zhong.origin.x > a.origin.x && wen.origin.x > zhong.origin.x && b.origin.x > wen.origin.x);
+        assert!(close(zhong.origin.x - a.origin.x, a.size.width));
+        assert!(close(wen.origin.x - zhong.origin.x, zhong.size.width));
+        assert!(close(caret_mid.origin.x, wen.origin.x) && close(caret_mid.origin.y, wen.origin.y));
+        assert!(close(all.origin.x, a.origin.x) && close(all.size.width, (b.origin.x + b.size.width) - a.origin.x));
+
+        // Long single-line input scrolls horizontally; the caret's bounds stay shifted by scroll.
+        let long = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        workbench.update_in(cx, |workbench, window, cx| workbench.replace_text_in_range(Some(0..4), long, window, cx));
+        cx.run_until_parked();
+        let (left, scroll) = workbench.read_with(cx, |workbench, _| {
+            let text = workbench.input_view(InputId::Find).text.borrow();
+            (text.left, text.scroll)
+        });
+        assert!(scroll > 0., "long value must scroll horizontally");
+        let start_bounds = bounds(0..0, cx);
+        let end_bounds = bounds(long.len()..long.len(), cx);
+        assert!((f32::from(start_bounds.origin.x) - (left - scroll)).abs() < 0.1);
+        assert!(f32::from(end_bounds.origin.x) > left, "scrolled caret stays inside the visible input");
+    }
+
+    #[gpui::test]
+    fn input_box_bounds_follow_multiline_and_wrapped_rows(cx: &mut TestAppContext) {
+        let (workbench, cx) = workbench_with_find(cx);
+        workbench.update_in(cx, |workbench, window, cx| workbench.replace_text_in_range(None, "第一行\n第二行", window, cx));
+        cx.run_until_parked();
+        let bounds = |range: Range<usize>, cx: &mut gpui::VisualTestContext| {
+            workbench.update_in(cx, |workbench, window, cx| workbench.bounds_for_range(range, Bounds::default(), window, cx)).expect("multiline bounds")
+        };
+        let (line1, line2, cross) = (bounds(0..1, cx), bounds(4..5, cx), bounds(1..5, cx));
+        let close = |x: Pixels, y: Pixels| (f32::from(x) - f32::from(y)).abs() < 0.1;
+        assert!(close(line1.origin.x, line2.origin.x), "second line starts at the same left edge");
+        assert!(close(line2.origin.y - line1.origin.y, line1.size.height), "second line sits one line height below");
+        assert!(close(cross.origin.y, line1.origin.y) && cross.size.width > px(0.));
+
+        // Wrapped SCM input: a long line breaks across visual rows and bounds follow the wrapped row.
+        workbench.update_in(cx, |workbench, window, cx| {
+            let register = vec![json!(0), json!("git"), json!("Git"), json!("/w/repo")];
+            drop(workbench.handle_scm_request("$registerSourceControl", &register, window, cx));
+            drop(workbench.execute_command("workbench.view.scm", vec![], window, cx));
+            workbench.set_part_hidden(crate::workbench::layout::Part::SideBar, false, cx);
+            workbench.focus_scm_input(window, cx);
+            workbench.replace_text_in_range(None, "Wrap the long lines of the commit message input so that bounds follow wrapped rows", window, cx);
+        });
+        cx.run_until_parked();
+        let (rows, row_offset) = workbench.read_with(cx, |workbench, _| {
+            let text = workbench.input_view(InputId::ScmInput).text.borrow();
+            (text.lines.len(), text.lines.get(1).map(|entry| entry.char_start))
+        });
+        assert!(rows > 1, "SCM input should wrap into multiple rows");
+        let second_row_start = row_offset.unwrap();
+        let (row0, row1) = (bounds(0..1, cx), bounds(second_row_start..second_row_start + 1, cx));
+        assert!(row1.origin.y > row0.origin.y, "wrapped row sits below row 0");
+        assert!(close(row1.origin.x, row0.origin.x), "wrapped row starts at the left edge");
+    }
+
+    #[gpui::test]
+    fn input_box_ime_composition_updates_caret_within_marked_text(cx: &mut TestAppContext) {
+        let (workbench, cx) = workbench_with_find(cx);
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.replace_text_in_range(None, "前", window, cx);
+            workbench.replace_and_mark_text_in_range(None, "測試中文", Some(2..2), window, cx);
+            assert_eq!(workbench.input_box(InputId::Find).unwrap().value, "前測試中文");
+            assert_eq!(workbench.marked_text_range(window, cx), Some(1..5));
+            assert_eq!(workbench.selected_text_range(false, window, cx).map(|s| s.range), Some(3..3));
+
+            workbench.replace_and_mark_text_in_range(None, "測試中文輸入", Some(4..4), window, cx);
+            assert_eq!(workbench.input_box(InputId::Find).unwrap().value, "前測試中文輸入");
+            assert_eq!(workbench.marked_text_range(window, cx), Some(1..7));
+            assert_eq!(workbench.selected_text_range(false, window, cx).map(|s| s.range), Some(5..5));
+        });
+        cx.run_until_parked();
+        workbench.update_in(cx, |workbench, window, cx| {
+            let caret = workbench.bounds_for_range(5..5, Bounds::default(), window, cx).unwrap();
+            let fifth = workbench.bounds_for_range(5..6, Bounds::default(), window, cx).unwrap();
+            assert!((f32::from(caret.origin.x) - f32::from(fifth.origin.x)).abs() < 0.1);
+            assert!((f32::from(caret.origin.y) - f32::from(fifth.origin.y)).abs() < 0.1);
+
+            workbench.replace_text_in_range(None, "測試中文輸入", window, cx);
+            assert_eq!(workbench.input_box(InputId::Find).unwrap().value, "前測試中文輸入");
+            assert_eq!(workbench.marked_text_range(window, cx), None);
+            assert_eq!(workbench.selected_text_range(false, window, cx).map(|s| s.range), Some(7..7));
+        });
+    }
 }

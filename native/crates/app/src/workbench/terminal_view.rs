@@ -2,7 +2,6 @@
 //! side by side when split, with the tabs list at their right once there are two terminals.
 
 pub(super) mod grid;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod ime;
 mod pty_turn;
 mod tabs_sash;
@@ -84,7 +83,7 @@ enum SelectionDrag {
 
 pub struct TerminalView {
     pub(super) focus: FocusHandle,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     ime_blur: Option<(ime::Owner, [gpui::Subscription; 2])>,
     pub(super) instances: Vec<TerminalInstance>,
     /// terminalService.ts `createDetachedTerminal`: read-only terminals without a process, in no group or list.
@@ -256,7 +255,7 @@ impl TerminalView {
         }
         TerminalView {
             focus: cx.focus_handle().tab_stop(true),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             ime_blur: None,
             instances: Vec::new(),
             detached: Vec::new(),
@@ -370,7 +369,7 @@ impl TerminalView {
 
     // Panel tabs and splits share a focus handle. A hidden pane may not paint again until it is active.
     fn reset_ime(&mut self) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         if let Some(instance) = self.active_instance_mut() {
             instance.reset_ime();
         }
@@ -1629,14 +1628,14 @@ impl Workbench {
 
     /// The focused terminal holds an input method's composition (`isKeyInComposition`).
     pub(super) fn terminal_composing(&self, window: &Window) -> bool {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             let view = &self.terminal_view;
             view.focus.is_focused(window) && view.active_instance_id().and_then(|id| view.instance(id)).is_some_and(|instance| {
                 instance.preedit.is_some() && view.ime_in_window(instance.id, instance.ime_generation, window)
             })
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let _ = window;
             false
@@ -2296,9 +2295,8 @@ impl Workbench {
         self.terminal_view.pane_bounds.insert(id, xterm_bounds);
         let sticky = self.terminal_sticky_scroll(id);
         let instance = self.terminal_view.instance(id).expect("resized above");
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         let focused = focused && self.terminal_view.ime_in_window(id, instance.ime_generation, window);
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if focused && !detached {
             let handler = ime::TerminalIme::new(cx.weak_entity(), instance, xterm_bounds);
             window.handle_input(&self.terminal_view.focus, handler, cx);

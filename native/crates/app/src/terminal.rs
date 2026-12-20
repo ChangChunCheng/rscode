@@ -143,10 +143,10 @@ pub struct TerminalInstance {
     /// xterm `isCursorInitialized`: set by a focus, a key or a screen switch; the cursor draws only after it.
     pub cursor_initialized: bool,
     /// xterm.js `CompositionHelper`: the text an input method is composing, shown at the cursor and not yet sent.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub preedit: Option<String>,
     /// A handler from an earlier visit must not commit into this pane after a switch back.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub ime_generation: u64,
 }
 
@@ -260,9 +260,9 @@ impl TerminalInstance {
             navigation_highlight: None,
             statuses: Vec::new(),
             cursor_initialized: false,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             preedit: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             ime_generation: 0,
         };
         let receiver = instance.spawn(cols, rows, false);
@@ -296,14 +296,14 @@ impl TerminalInstance {
     }
 
     pub fn preedit(&self) -> Option<&str> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         return self.preedit.as_deref();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         None
     }
 
     pub fn reset_ime(&mut self) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             self.preedit = None;
             self.ime_generation = self.ime_generation.wrapping_add(1);

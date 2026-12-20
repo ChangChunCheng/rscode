@@ -1426,7 +1426,7 @@ impl WindowsWindowInner {
             )
             .log_err();
         }
-        Some(0)
+        None
     }
 
     fn handle_window_visibility_changed(

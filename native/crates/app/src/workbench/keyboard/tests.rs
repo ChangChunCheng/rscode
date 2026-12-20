@@ -137,7 +137,7 @@ fn keybindings_are_not_dispatched_while_an_ime_composition_is_in_progress(cx: &m
     assert_eq!(press(&workbench, "cmd-k", cx, &calls).0, ["myCommand"]);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 #[gpui::test]
 fn keybindings_wait_while_the_terminal_composes(cx: &mut TestAppContext) {
     let (workbench, cx, calls) = workbench_with(vec![kb_item("cmd+k", "myCommand", None)], cx);
