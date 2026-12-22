@@ -2202,6 +2202,7 @@ pub struct PlatformInputHandler {
     cx: AsyncWindowContext,
     handler: Box<dyn InputHandler>,
     focus_id: Option<crate::FocusId>,
+    target: Option<u64>,
 }
 
 #[expect(missing_docs)]
@@ -2214,10 +2215,12 @@ pub struct PlatformInputHandler {
 )]
 impl PlatformInputHandler {
     pub fn new(cx: AsyncWindowContext, handler: Box<dyn InputHandler>) -> Self {
+        let target = handler.input_target();
         Self {
             cx,
             handler,
             focus_id: None,
+            target,
         }
     }
 
@@ -2232,6 +2235,12 @@ impl PlatformInputHandler {
     /// use it to detect a field change without restarting the keyboard session.
     pub fn focus_id(&self) -> Option<crate::FocusId> {
         self.focus_id
+    }
+
+    /// See [`InputHandler::input_target`]. Read when the handler is made, so a
+    /// backend can compare it without the app.
+    pub fn input_target(&self) -> Option<u64> {
+        self.target
     }
 
     pub fn selected_text_range(&mut self, ignore_disabled_input: bool) -> Option<UTF16Selection> {
@@ -2719,6 +2728,15 @@ pub trait InputHandler: 'static {
         _cx: &mut App,
     ) -> bool {
         keystroke.key != "enter"
+    }
+
+    /// Tells apart recipients that share one focus handle, such as the panes of
+    /// a terminal view. A backend that keeps a native composition open across
+    /// frames, or that defers an edit such as a paste, compares it together with
+    /// the focus id, so text meant for one recipient does not reach the next.
+    /// `None` when the focus handle alone names the recipient.
+    fn input_target(&self) -> Option<u64> {
+        None
     }
 
     /// Get this handler's preferences for platform text assistance.

@@ -18,6 +18,7 @@ pub(crate) mod drop_target_helper;
 pub(crate) mod font_fallback;
 pub(crate) mod frame_schedule;
 pub(crate) mod initial_placement;
+pub(crate) mod input_target;
 pub(crate) mod minimize_restore;
 #[cfg(test)]
 pub(crate) mod native_tests;

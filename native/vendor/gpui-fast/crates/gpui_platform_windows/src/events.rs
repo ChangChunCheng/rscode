@@ -503,17 +503,19 @@ impl WindowsWindowInner {
     }
 
     fn handle_paste_msg(self: &Rc<Self>) -> Option<isize> {
-        let focus_id = self.with_input_handler(|handler| handler.focus_id())??;
+        let recipient = self.with_input_handler(|handler| crate::fast::input_target::recipient(handler))?;
+        recipient.0?;
         let item = read_from_clipboard()?;
 
         // WM_PASTE can be sent while App is mutably borrowed, so defer both the query and the edit
-        // and check that the original field still has focus before pasting.
+        // and check that the original field still has focus before pasting (`fast::input_target`:
+        // and is still the same recipient of that focus).
         let this = Rc::downgrade(self);
         self.executor
             .spawn(async move {
                 let Some(this) = this.upgrade() else { return };
                 this.with_input_handler(|handler| {
-                    if handler.focus_id() == Some(focus_id)
+                    if crate::fast::input_target::recipient(handler) == recipient
                         && handler.query_accepts_focused_text_input()
                     {
                         handler.paste(item);
@@ -1689,13 +1691,13 @@ impl WindowsWindowInner {
     }
 }
 
-struct ImeContext {
+pub(crate) struct ImeContext {
     hwnd: HWND,
     himc: HIMC,
 }
 
 impl ImeContext {
-    fn get(hwnd: HWND) -> Option<Self> {
+    pub(crate) fn get(hwnd: HWND) -> Option<Self> {
         let himc = unsafe { ImmGetContext(hwnd) };
         if himc.is_invalid() {
             return None;

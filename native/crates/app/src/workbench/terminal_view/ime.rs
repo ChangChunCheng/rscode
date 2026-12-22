@@ -7,7 +7,7 @@
 
 use std::ops::Range;
 
-use gpui::{App, Bounds, InputHandler, Pixels, Point, UTF16Selection, WeakEntity, Window, point, px, size};
+use gpui::{App, Bounds, ClipboardItem, InputHandler, Pixels, Point, UTF16Selection, WeakEntity, Window, point, px, size};
 
 use super::{TerminalInstance, Workbench, grid};
 use crate::workbench::menubar::MenubarState;
@@ -246,6 +246,37 @@ impl InputHandler for TerminalIme {
     #[cfg(target_os = "macos")]
     fn apple_press_and_hold_enabled(&mut self) -> bool {
         false
+    }
+
+    /// The panes share the view's focus handle, so the platform tells this pane's session apart by it: Windows
+    /// cancels a composition left open by another pane or session, and pastes only into the pane that got `WM_PASTE`
+    /// (gpui_platform_windows `fast::input_target`).
+    fn input_target(&self) -> Option<u64> {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        return Some(u64::from(self.id).rotate_left(48) ^ self.generation);
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        return Some(u64::from(self.id));
+    }
+
+    /// A platform paste (Windows `WM_PASTE`) takes the terminal's own paste, as `workbench.action.terminal.paste`
+    /// does (terminal.clipboard.contribution.ts `_paste`): the multi-line warning, then bracketed paste per
+    /// `terminal.integrated.ignoreBracketedPasteMode`. Typed text refuses line breaks and sends no paste brackets.
+    fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut App) {
+        let Some(text) = item.text() else { return };
+        let _ = self.workbench.update(cx, |workbench, cx| {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            if !workbench.terminal_view.ime_in_window(self.id, self.generation, window) {
+                return;
+            }
+            if !self.focused(workbench, window) {
+                return;
+            }
+            let Some(instance) = workbench.terminal_view.instance(self.id) else { return };
+            if !self.current(instance) || instance.waiting_on_exit || instance.exit_code.is_some() {
+                return;
+            }
+            drop(workbench.paste_into_terminal(self.id, text, window, cx));
+        });
     }
 
     fn text_for_range(&mut self, _: Range<usize>, _: &mut Option<Range<usize>>, _: &mut Window, _: &mut App) -> Option<String> {
@@ -809,5 +840,50 @@ mod tests {
         cx.update(|window, cx| ime.replace_text_in_range(None, "世界", window, cx));
         assert_eq!(*received.borrow(), ["你好", "世界"]);
         assert_eq!(preedit(&workbench, ime.id, cx), None);
+    }
+
+    /// A platform paste (Windows `WM_PASTE`) is the terminal's paste (terminal.clipboard.contribution.ts `_paste`):
+    /// line breaks become carriage returns inside the paste brackets the shell asked for, where typed text refuses
+    /// them, and a composition on screen stays.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[gpui::test]
+    fn a_platform_paste_takes_the_terminal_paste(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx, mut ime, received) = preedit_terminal(cx);
+        let id = ime.id;
+        workbench.update(cx, |workbench, _| {
+            let colors = crate::terminal::colors::TerminalColors::new(&workbench.theme);
+            workbench.terminal_view.instance_mut(id).unwrap().process(b"\x1b[?2004h", &colors);
+        });
+        cx.update(|window, cx| {
+            ime.replace_and_mark_text_in_range(None, "한", None, window, cx);
+            ime.paste(ClipboardItem::new_string("a\nb".into()), window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(*received.borrow(), ["\x1b[200~a\rb\x1b[201~"]);
+        assert_eq!(preedit(&workbench, id, cx).as_deref(), Some("한"));
+    }
+
+    /// The panes share a focus handle, so the platform keeps a composition or a deferred paste to its pane and
+    /// session by `input_target` (gpui_platform_windows `fast::input_target`); a stale handler pastes nothing.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[gpui::test]
+    fn each_pane_and_session_is_its_own_input_target(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx, mut ime, received) = preedit_terminal(cx);
+        let id = ime.id;
+        let (other, next_session) = cx.update(|window, cx| {
+            workbench.update(cx, |workbench, cx| {
+                let launch = ShellLaunchConfig { extension_pty: true, cwd: std::env::temp_dir(), ..Default::default() };
+                let other = workbench.add_terminal(launch, Some(id), window, cx);
+                let other = TerminalIme::new(cx.weak_entity(), workbench.terminal_view.instance(other).unwrap(), Bounds::default());
+                workbench.terminal_view.set_active(id);
+                let next_session = TerminalIme::new(cx.weak_entity(), workbench.terminal_view.instance(id).unwrap(), Bounds::default());
+                (other, next_session)
+            })
+        });
+        assert_ne!(ime.input_target(), other.input_target(), "another pane");
+        assert_ne!(ime.input_target(), next_session.input_target(), "the same pane after a switch away and back");
+        cx.update(|window, cx| ime.paste(ClipboardItem::new_string("ls".into()), window, cx));
+        cx.run_until_parked();
+        assert!(received.borrow().is_empty(), "the session that got the paste has ended");
     }
 }

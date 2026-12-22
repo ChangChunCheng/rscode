@@ -71,6 +71,7 @@ pub(crate) struct WindowsWindowState {
     pub(crate) mouse_tracking: Cell<bool>,
     pub(crate) last_visibility: Cell<Option<WindowVisibility>>,
     pub(crate) fast_teardown: crate::fast::teardown::Teardown,
+    pub(crate) fast_input_target: crate::fast::input_target::InstalledInput,
     pub(crate) direct_manipulation: DirectManipulationHandler,
 
     pub(crate) renderer: RefCell<GraphicsRenderer>,
@@ -199,6 +200,7 @@ impl WindowsWindowState {
             mouse_tracking: Cell::new(false),
             last_visibility: Cell::new(None),
             fast_teardown: crate::fast::teardown::Teardown::default(),
+            fast_input_target: crate::fast::input_target::InstalledInput::default(),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
             click_state,
@@ -789,6 +791,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
+        crate::fast::input_target::before_install(self, &input_handler);
         self.state.input_handler.set(Some(input_handler));
     }
 

@@ -1,0 +1,84 @@
+//! Keeps text meant for one input recipient from reaching another that shares
+//! its focus handle.
+//!
+//! Upstream tells input fields apart by `PlatformInputHandler::focus_id`. A
+//! view can register several recipients under one focus handle, as the
+//! terminal's panes do, and name each with `InputHandler::input_target`. Two
+//! things then outlive the handler they started on:
+//!
+//! - an IME composition: Win32 keeps it open on the window's input context
+//!   while GPUI replaces the handler at the next frame, so its result would be
+//!   committed into the next recipient. It is cancelled before a handler of the
+//!   same focus but another target is installed, while the window holds no
+//!   handler, so the messages the cancel sends reach none.
+//! - `WM_PASTE`, which `handle_paste_msg` defers: it pastes only if the handler
+//!   at delivery is the same recipient, target included.
+
+use std::cell::Cell;
+
+use gpui::{FocusId, PlatformInputHandler};
+use windows::Win32::UI::{
+    Input::{
+        Ime::{CPS_CANCEL, ImmNotifyIME, NI_COMPOSITIONSTR},
+        KeyboardAndMouse::GetFocus,
+    },
+};
+
+use crate::{WindowsWindowInner, events::ImeContext};
+
+/// The focus and target of an input handler.
+pub(crate) type Recipient = (Option<FocusId>, Option<u64>);
+
+pub(crate) fn recipient(handler: &PlatformInputHandler) -> Recipient {
+    (handler.focus_id(), handler.input_target())
+}
+
+/// The recipient of the handler last installed in the window.
+#[derive(Default)]
+pub(crate) struct InstalledInput(Cell<Option<Recipient>>);
+
+/// The same focus handle now names another recipient. A change of focus is
+/// left to upstream's handling of focus and IME eligibility.
+fn target_changed(previous: Option<Recipient>, next: Recipient) -> bool {
+    previous.is_some_and(|(focus, target)| focus == next.0 && target != next.1)
+}
+
+/// Forwarded to by `WindowsWindow::set_input_handler`, before it installs
+/// `handler`.
+pub(crate) fn before_install(window: &WindowsWindowInner, handler: &PlatformInputHandler) {
+    let next = recipient(handler);
+    let previous = window.state.fast_input_target.0.replace(Some(next));
+    if target_changed(previous, next) && !window.state.fast_teardown.destroyed() {
+        cancel_composition(window);
+    }
+}
+
+fn cancel_composition(window: &WindowsWindowInner) {
+    // The input context is per thread: only the window with the keyboard focus
+    // owns the composition, as in `update_ime_enabled`.
+    // SAFETY: `GetFocus` reads the calling thread's focus window and takes no pointers.
+    if unsafe { GetFocus() } != window.hwnd {
+        return;
+    }
+    let Some(context) = ImeContext::get(window.hwnd) else {
+        return;
+    };
+    // SAFETY: `context` holds the window's input context until it is dropped
+    // after this call. The call fails, harmlessly, when nothing is composing.
+    let _ = unsafe { ImmNotifyIME(*context, NI_COMPOSITIONSTR, CPS_CANCEL, 0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::target_changed;
+
+    #[test]
+    fn only_another_target_under_the_same_focus_cancels() {
+        let focus = None;
+        assert!(!target_changed(None, (focus, Some(1))), "the first handler");
+        assert!(!target_changed(Some((focus, Some(1))), (focus, Some(1))), "the same pane drawn again");
+        assert!(target_changed(Some((focus, Some(1))), (focus, Some(2))), "another pane, or the same pane's next session");
+        assert!(target_changed(Some((focus, None)), (focus, Some(2))));
+        assert!(!target_changed(Some((focus, None)), (focus, None)), "fields named by their focus alone");
+    }
+}
