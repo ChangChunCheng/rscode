@@ -136,5 +136,9 @@ exthost = { path = "../exthost", features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 gpui_platform = { workspace = true, features = ["font-kit", "test-support"] }
 
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+# The input method calls of the native terminal composition check (workbench/terminal_view/ime/native_tests.rs).
+windows-sys = { version = "0.61", features = ["Win32_UI_Input_Ime"] }
+
 [features]
 screenshot = ["gpui/test-support", "gpui_platform/test-support"]

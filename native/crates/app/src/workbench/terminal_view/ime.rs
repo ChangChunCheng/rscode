@@ -12,6 +12,9 @@ use gpui::{App, Bounds, ClipboardItem, InputHandler, Pixels, Point, UTF16Selecti
 use super::{TerminalInstance, Workbench, grid};
 use crate::workbench::menubar::MenubarState;
 
+#[cfg(all(test, target_os = "windows"))]
+mod native_tests;
+
 /// A focus handle can appear in several windows and follow several panes in one frame.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
