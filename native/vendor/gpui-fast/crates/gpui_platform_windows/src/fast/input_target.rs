@@ -30,7 +30,7 @@ use windows::Win32::UI::{
 use crate::{WindowsWindowInner, events::ImeContext};
 
 /// The focus and target of an input handler.
-pub(crate) type Recipient = (Option<FocusId>, Option<u64>);
+pub(crate) type Recipient = (Option<FocusId>, Option<u128>);
 
 pub(crate) fn recipient(handler: &PlatformInputHandler) -> Recipient {
     (handler.focus_id(), handler.input_target())
@@ -42,7 +42,7 @@ pub(crate) struct InstalledInput(Cell<Option<Recipient>>);
 
 /// Another recipient, where one of the two names a target. A change between
 /// fields named by their focus alone is left to upstream.
-fn target_changed<Focus: PartialEq>(previous: Option<(Focus, Option<u64>)>, next: (Focus, Option<u64>)) -> bool {
+fn target_changed<Focus: PartialEq>(previous: Option<(Focus, Option<u128>)>, next: (Focus, Option<u128>)) -> bool {
     previous.is_some_and(|previous| previous != next && (previous.1.is_some() || next.1.is_some()))
 }
 

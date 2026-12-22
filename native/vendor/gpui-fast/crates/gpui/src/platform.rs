@@ -2202,7 +2202,7 @@ pub struct PlatformInputHandler {
     cx: AsyncWindowContext,
     handler: Box<dyn InputHandler>,
     focus_id: Option<crate::FocusId>,
-    target: Option<u64>,
+    target: Option<u128>,
 }
 
 #[expect(missing_docs)]
@@ -2239,7 +2239,7 @@ impl PlatformInputHandler {
 
     /// See [`InputHandler::input_target`]. Read when the handler is made, so a
     /// backend can compare it without the app.
-    pub fn input_target(&self) -> Option<u64> {
+    pub fn input_target(&self) -> Option<u128> {
         self.target
     }
 
@@ -2735,7 +2735,7 @@ pub trait InputHandler: 'static {
     /// frames, or that defers an edit such as a paste, compares it together with
     /// the focus id, so text meant for one recipient does not reach the next.
     /// `None` when the focus handle alone names the recipient.
-    fn input_target(&self) -> Option<u64> {
+    fn input_target(&self) -> Option<u128> {
         None
     }
 

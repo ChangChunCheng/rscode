@@ -2307,7 +2307,8 @@ impl Workbench {
         instance.configure(config);
         self.terminal_view.pane_bounds.insert(id, xterm_bounds);
         let sticky = self.terminal_sticky_scroll(id);
-        if focused && !detached {
+        // An inactive window keeps its focus while an input of another window composes.
+        if focused && !detached && window.is_window_active() {
             self.clear_unfocused_input_marks(window);
         }
         let instance = self.terminal_view.instance(id).expect("resized above");

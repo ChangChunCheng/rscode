@@ -254,11 +254,11 @@ impl InputHandler for TerminalIme {
     /// The panes share the view's focus handle, so the platform tells this pane's session apart by it: Windows
     /// cancels a composition left open by another pane or session, and pastes only into the pane that got `WM_PASTE`
     /// (gpui_platform_windows `fast::input_target`).
-    fn input_target(&self) -> Option<u64> {
+    fn input_target(&self) -> Option<u128> {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        return Some(u64::from(self.id).rotate_left(48) ^ self.generation);
+        return Some(u128::from(self.id) << 64 | u128::from(self.generation));
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        return Some(u64::from(self.id));
+        return Some(u128::from(self.id));
     }
 
     /// A platform paste (Windows `WM_PASTE`) takes the terminal's own paste, as `workbench.action.terminal.paste`
@@ -860,6 +860,32 @@ mod tests {
         assert!(!workbench.read_with(cx, |workbench, _| workbench.input_composing()), "the unfocused input's mark is stale");
         cx.update(|window, cx| ime.replace_and_mark_text_in_range(None, "한", None, window, cx));
         assert_eq!(preedit(&workbench, ime.id, cx).as_deref(), Some("한"));
+    }
+
+    /// An inactive window keeps its focus, so its terminal can repaint focused while an input of another window
+    /// composes: that composition stays.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[gpui::test]
+    fn an_inactive_window_keeps_another_window_s_input_composition(cx: &mut gpui::TestAppContext) {
+        use crate::workbench::input_box_view::InputId;
+        let (workbench, cx, _, _) = preedit_terminal(cx);
+        cx.deactivate_window();
+        workbench.update(cx, |workbench, cx| {
+            workbench.input_view_mut(InputId::ScmInput).marked = Some(0..1);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(workbench.read_with(cx, |workbench, _| workbench.input_composing()));
+    }
+
+    /// Each pane and session is its own target: the id and the generation do not overlap.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn input_targets_do_not_overlap() {
+        let target = |id: u32, generation: u64| TerminalIme { workbench: WeakEntity::new_invalid(), id, generation, caret: Bounds::default() }.input_target();
+        assert_ne!(target(65537, 0), target(1, 1));
+        assert_ne!(target(1, 1 << 32), target(2, 0));
+        assert_eq!(target(7, 3), target(7, 3));
     }
 
     /// A platform paste (Windows `WM_PASTE`) is the terminal's paste (terminal.clipboard.contribution.ts `_paste`):
