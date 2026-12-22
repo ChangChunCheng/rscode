@@ -1,7 +1,7 @@
 //! Opt-in native Windows check: a Microsoft Bopomofo composition started in one terminal pane does not reach the pane
 //! a click moves to (gpui_platform_windows `fast::input_target`). It opens a real window and takes the mouse and the
 //! keyboard for a few seconds. On an interactive desktop whose input methods include Microsoft Bopomofo:
-//! `port/tools/checks/cargo-test -p app a_composition_stays_out_of_the_pane_a_click_moves_to -- --ignored`.
+//! `port/tools/checks/cargo-test -p app a_composition_stays_out_of_the_pane_a_click_moves_to --ignored`.
 
 use std::cell::RefCell;
 use std::path::Path;
@@ -28,8 +28,11 @@ type Received = Rc<RefCell<Vec<String>>>;
 
 #[derive(Debug, Default)]
 struct Outcome {
+    /// The first pane's composition before the click.
     composed: Option<String>,
-    first: Vec<String>,
+    /// What the first pane got by the time the second was active.
+    first_at_switch: Vec<String>,
+    second_active: bool,
     second: Vec<String>,
 }
 
@@ -131,18 +134,26 @@ fn a_composition_stays_out_of_the_pane_a_click_moves_to() {
             let composed = window.update(cx, |workbench, _, _| workbench.terminal_view.instance(first).unwrap().preedit.clone()).unwrap();
             click(hwnd, scale, second_bounds.center());
             pause(cx, 800).await;
+            let second_active = window.update(cx, |workbench, _, _| workbench.terminal_view.active_instance_id() == Some(second)).unwrap();
+            let first_at_switch = first_received.borrow().clone();
             key(VK_RETURN);
             pause(cx, 800).await;
-            *result.borrow_mut() = Some(Outcome { composed, first: first_received.take(), second: second_received.take() });
+            *result.borrow_mut() = Some(Outcome { composed, first_at_switch, second_active, second: second_received.take() });
             cx.update(|cx| cx.quit());
         })
         .detach();
     });
     done.store(true, Ordering::SeqCst);
     let outcome = outcome.take().expect("the run ended before the check");
-    // The first pane may get its own text if the input method commits it on the click, before the switch.
-    eprintln!("composed {:?}; first pane got {:?}; second pane got {:?}", outcome.composed, outcome.first, outcome.second);
+    eprintln!("{outcome:?}");
     let composed = outcome.composed.clone().expect("Microsoft Bopomofo composed nothing in the first pane: is it the active input method?");
+    assert!(outcome.second_active, "the click did not make the second pane active: {outcome:?}");
+    // Committing on the click, into the first pane, is right too, but leaves no composition for the switch to cancel.
+    assert!(
+        !outcome.first_at_switch.iter().any(|text| text.contains(composed.as_str())),
+        "the input method committed before the switch; cancellation was not exercised: {outcome:?}"
+    );
     assert!(!outcome.second.iter().any(|text| text.contains(composed.as_str())), "the composition of the first pane reached the second: {outcome:?}");
     assert!(outcome.second.iter().all(|text| text.is_ascii()), "the second pane got composed text: {outcome:?}");
+    assert!(outcome.second.iter().any(|text| text == "\r"), "the Enter after the switch did not reach the second pane: {outcome:?}");
 }
