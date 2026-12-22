@@ -2307,6 +2307,9 @@ impl Workbench {
         instance.configure(config);
         self.terminal_view.pane_bounds.insert(id, xterm_bounds);
         let sticky = self.terminal_sticky_scroll(id);
+        if focused && !detached {
+            self.clear_unfocused_input_marks(window);
+        }
         let instance = self.terminal_view.instance(id).expect("resized above");
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let focused = focused && self.terminal_view.ime_in_window(id, instance.ime_generation, window);

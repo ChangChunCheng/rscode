@@ -520,6 +520,20 @@ impl Workbench {
         self.input_ids().any(|id| self.input_view(id).marked.is_some())
     }
 
+    /// A composition ends when the focus leaves its input element: on Windows the platform cancels it as a terminal
+    /// pane takes the focus (gpui_platform_windows `fast::input_target`), and no input method call reaches the
+    /// unfocused element to clear its mark, which would keep `input_composing` holding the keys and the terminal's
+    /// own composition.
+    pub(super) fn clear_unfocused_input_marks(&mut self, window: &Window) {
+        if !self.input_composing() {
+            return;
+        }
+        let focused = self.focused_input(window);
+        for id in self.input_ids().filter(|id| Some(*id) != focused) {
+            self.input_view_mut(id).marked = None;
+        }
+    }
+
     fn input_ids(&self) -> impl Iterator<Item = InputId> + use<> {
         let dialog_inputs = self.dialogs.first().map_or(0, |shown| shown.inputs.len());
         INPUTS.into_iter().chain(SEARCH_FIELDS.map(InputId::Search)).chain(SEARCH_EDITOR_FIELDS.map(InputId::SearchEditor)).chain((0..dialog_inputs).map(InputId::Dialog))

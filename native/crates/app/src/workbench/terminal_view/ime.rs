@@ -845,6 +845,23 @@ mod tests {
         assert_eq!(preedit(&workbench, ime.id, cx), None);
     }
 
+    /// A composition left in an input element as the focus moves to a terminal (on Windows the platform cancels it,
+    /// and no input method call reaches the element again) does not hold the keys or the terminal's own composition.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[gpui::test]
+    fn a_stale_input_mark_is_cleared_when_the_terminal_paints_focused(cx: &mut gpui::TestAppContext) {
+        use crate::workbench::input_box_view::InputId;
+        let (workbench, cx, mut ime, _) = preedit_terminal(cx);
+        workbench.update(cx, |workbench, cx| {
+            workbench.input_view_mut(InputId::ScmInput).marked = Some(0..1);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(!workbench.read_with(cx, |workbench, _| workbench.input_composing()), "the unfocused input's mark is stale");
+        cx.update(|window, cx| ime.replace_and_mark_text_in_range(None, "한", None, window, cx));
+        assert_eq!(preedit(&workbench, ime.id, cx).as_deref(), Some("한"));
+    }
+
     /// A platform paste (Windows `WM_PASTE`) is the terminal's paste (terminal.clipboard.contribution.ts `_paste`):
     /// line breaks become carriage returns inside the paste brackets the shell asked for, where typed text refuses
     /// them, and a composition on screen stays.
