@@ -117,18 +117,18 @@ fn cursor_moves_stop_after_an_inlay_hint() {
     assert_eq!(editor.line_layout(1).cursor_x(2, 1), 5.);
     // Down onto the hint's column lands after it, up before it.
     editor.set_selections(vec![crate::editor::Selection::caret(Position::new(0, 2))]);
-    editor.move_vertically(true, false);
+    editor.move_vertically(true, false, 1);
     assert_eq!(head(&editor), (2, 1));
     editor.set_selections(vec![crate::editor::Selection::caret(Position::new(2, 2))]);
-    editor.move_vertically(false, false);
+    editor.move_vertically(false, false, 1);
     assert_eq!(head(&editor), (2, 0));
     // `MoveOperations.vertical` counts the hint's chars of the view line "f(abc1);abc": down from "f(1|" keeps visible
     // column 6, up from "abcd|" lands in the hint and goes before it.
     editor.set_selections(vec![crate::editor::Selection::caret(Position::new(1, 3))]);
-    editor.move_vertically(true, false);
+    editor.move_vertically(true, false, 1);
     assert_eq!(editor.selection().head, Position::new(2, 4));
     editor.set_selections(vec![crate::editor::Selection::caret(Position::new(2, 4))]);
-    editor.move_vertically(false, false);
+    editor.move_vertically(false, false, 1);
     assert_eq!(head(&editor), (2, 0));
     // End goes to the view line's max column, after a hint at the line's end.
     editor.move_to_line_edge(true, false);
@@ -265,7 +265,7 @@ fn shaped_layout_aligns_thai_clusters_with_injections_and_clicks() {
 
 #[test]
 fn open_editor_shaped_line_cache_aligns_columns_and_vertical_cursor_moves() {
-    let mut editor = crate::editor::edit::tests::editor("ที่นี่มีน้ำ\nabcdef", "\n");
+    let mut editor = crate::editor::edit::tests::editor("ที่นี่มีน้ำ\nabcdef\nabcdef", "\n");
     let shaped: Rc<[f32]> = Rc::from([0., 1., 1., 1., 2., 2., 2., 3., 3., 5., 5., 5.]);
     editor.set_shaped_context(7, None);
     editor.store_shaped_line(0, shaped);
@@ -278,10 +278,16 @@ fn open_editor_shaped_line_cache_aligns_columns_and_vertical_cursor_moves() {
     assert_eq!(editor.column_at_x(0, 4.8), 11);
 
     editor.set_selections(vec![crate::editor::Selection::caret(Position::new(1, 3))]);
-    editor.move_vertically(false, false);
+    editor.move_vertically(false, false, 1);
     assert_eq!(editor.selection().head, Position::new(0, 8));
-    editor.move_vertically(true, false);
+    editor.move_vertically(true, false, 1);
     assert_eq!(editor.selection().head, Position::new(1, 3));
+
+    editor.set_selections(vec![crate::editor::Selection::caret(Position::new(2, 3))]);
+    editor.move_vertically(false, false, 2);
+    assert_eq!(editor.selection().head, Position::new(0, 8));
+    editor.move_vertically(true, false, 2);
+    assert_eq!(editor.selection().head, Position::new(2, 3));
 
     editor.set_selections(vec![crate::editor::Selection::caret(Position::new(0, 0))]);
     editor.type_text("x");
@@ -303,9 +309,9 @@ fn moving_down_twice_at_a_shaped_document_end_resets_the_preferred_column() {
     editor.set_shaped_context(7, None);
     editor.store_shaped_line(1, Rc::from([0., 1., 1.]));
     editor.set_selections(vec![crate::editor::Selection::caret(Position::new(0, 5))]);
-    editor.move_vertically(true, false);
+    editor.move_vertically(true, false, 1);
     assert_eq!(editor.selection().head, Position::new(1, 2));
-    editor.move_vertically(true, false);
-    editor.move_vertically(false, false);
+    editor.move_vertically(true, false, 1);
+    editor.move_vertically(false, false, 1);
     assert_eq!(editor.selection().head, Position::new(0, 1));
 }

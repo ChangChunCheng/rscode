@@ -288,16 +288,19 @@ impl Workbench {
     /// center, on text it goes to the clicked span's start, elsewhere on the line to the line's start.
     fn click_sticky_line(&mut self, end_line: usize, position: Option<Position>, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         let modifiers = event.modifiers();
-        // `_createClickLinkGesture` `onExecute`: Cmd+click on text goes to the definition of the projected span (Alt
-        // opens it to the side); with several candidates the clicked line is revealed first.
-        if modifiers.platform && !modifiers.control && event.standard_click() {
+        // `_createClickLinkGesture` `onExecute`: a click with the trigger modifier on text goes to the definition of the
+        // projected span (the side-by-side one opens it to the side); with several candidates the clicked line is
+        // revealed first. On macOS a click with Ctrl is a right click.
+        let (trigger, side_by_side) = self.link_modifiers(modifiers);
+        let right_click = crate::keybindings::OS == crate::keybindings::Os::Macintosh && modifiers.control;
+        if trigger && !right_click && event.standard_click() {
             let (Some(position), Some((line, columns))) = (position, self.sticky_scroll.projected_span.clone()) else { return };
             if self.sticky_scroll.candidate_definitions > 1 {
                 let start = Position::new(position.line, 0);
                 self.reveal_from_sticky(start, Reveal::Position(start), window, cx);
             }
             window.focus(&self.editor_focus, cx);
-            self.go_to_definition_with_location(Position::new(line - 1, columns.start)..Position::new(line - 1, columns.end), modifiers.alt, window, cx);
+            self.go_to_definition_with_location(Position::new(line - 1, columns.start)..Position::new(line - 1, columns.end), side_by_side, window, cx);
             return;
         }
         if modifiers.control || modifiers.alt || modifiers.platform || !event.standard_click() {
@@ -508,7 +511,7 @@ mod tests {
     fn cmd_over_a_sticky_span_with_definitions_underlines_it(cx: &mut gpui::TestAppContext) {
         use crate::workbench::goto_symbol::tests::{answer, link, open};
         let (workbench, cx, receiver, dir) = open(cx, "sticky-link", "function foo() {\n  return 1;\n}\n");
-        let cmd = gpui::Modifiers { platform: true, ..Default::default() };
+        let cmd = crate::keybindings::ctrl_cmd_key();
         let underlined = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.sticky_link_styles(workbench.editors.active().unwrap(), 1, 4).iter().map(|(range, _)| range.clone()).collect::<Vec<_>>());
 
         workbench.update(cx, |workbench, cx| workbench.sticky_link_moved(Some((1, 9..12)), gpui::Modifiers::default(), cx));

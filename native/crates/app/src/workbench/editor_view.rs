@@ -31,6 +31,7 @@ pub(super) mod quick_diff_widget;
 pub(super) mod sticky_scroll_view;
 #[cfg(test)]
 mod fit_tabs;
+mod tab_labels;
 pub(super) mod tab_scroll;
 pub(super) mod tab_wrap;
 pub(super) mod text_decorations;
@@ -42,6 +43,7 @@ use serde_json::{Value, json};
 use font_info::EditorFont;
 
 use super::Workbench;
+use super::editor_groups::TabBar;
 use super::minimap_view::minimap_info;
 use super::search_editor_view::SEARCH_EDITOR_SCHEME;
 use super::terminal_editor::TERMINAL_EDITOR_SCHEME;
@@ -58,7 +60,7 @@ use crate::editor::folding::FoldDecoration;
 use crate::editor::whitespace::whitespace_marks;
 use crate::multi_diff_editor::MULTI_DIFF_EDITOR_SCHEME;
 use crate::theme::ThemeKind;
-use crate::workbench::editor_options::{COLUMN_SELECTION, CURSOR_STYLE, DOUBLE_CLICK_SELECTS_BLOCK, GUIDES_BRACKET_PAIRS, GUIDES_BRACKET_PAIRS_HORIZONTAL, GUIDES_HIGHLIGHT_ACTIVE_BRACKET_PAIR, GUIDES_HIGHLIGHT_ACTIVE_INDENTATION, GUIDES_INDENTATION, MOUSE_WHEEL_ZOOM, MULTI_CURSOR_MODIFIER, OVERTYPE_CURSOR_STYLE, RENDER_CONTROL_CHARACTERS, RENDER_WHITESPACE, ROUNDED_SELECTION};
+use crate::workbench::editor_options::{COLUMN_SELECTION, CURSOR_STYLE, DOUBLE_CLICK_SELECTS_BLOCK, GUIDES_BRACKET_PAIRS, GUIDES_BRACKET_PAIRS_HORIZONTAL, GUIDES_HIGHLIGHT_ACTIVE_BRACKET_PAIR, GUIDES_HIGHLIGHT_ACTIVE_INDENTATION, GUIDES_INDENTATION, MOUSE_WHEEL_ZOOM, MULTI_CURSOR_MODIFIER, OVERTYPE_CURSOR_STYLE, RENDER_CONTROL_CHARACTERS, RENDER_WHITESPACE, ROUNDED_SELECTION, SCROLL_BEYOND_LAST_LINE};
 
 /// The editor font when neither `editor.fontFamily` nor the platform's monospace families name an installed family
 /// (`font_info.rs` `first_installed`), and of the widgets that do not read it yet.
@@ -100,7 +102,7 @@ const FOLD_CONTROLS_FADE: Duration = Duration::from_millis(500);
 impl Workbench {
     /// `secondary`: the drawn secondary side when the active editor is a side by side editor; `preferences`: the drawn
     /// Settings or Keyboard Shortcuts editor when the active editor is one.
-    pub(super) fn text_editor_part(&self, secondary: Option<gpui::AnyElement>, preferences: Option<gpui::AnyElement>, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn text_editor_part(&mut self, secondary: Option<gpui::AnyElement>, preferences: Option<gpui::AnyElement>, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let editor = self.editors.pane_editor().expect("text editor part is drawn only with an editor open");
         if !self.editor_groups.drawing_inactive {
             self.schedule_unusual_line_terminators_check(editor, window, cx);
@@ -114,7 +116,7 @@ impl Workbench {
         // The title's add tab buttons and editor actions share one key context (it clones every setting's context key),
         // built when the first of them asks for it.
         let context = OnceCell::new();
-        self.measure_group_height(part)
+        let part = self.measure_group_height(part)
             .map(|part| match show_tabs {
                 "multiple" => part.child(self.tab_strip(&context, window, cx)),
                 "single" => part.child(self.single_editor_tab_title(self.active_text_editor_control().unwrap_or(editor), breadcrumbs, &context, window, cx)),
@@ -142,23 +144,46 @@ impl Workbench {
             .map(|part| match self.editors.active_diff() {
                 Some(crate::diff_editor::DiffInput { custom: Some(custom), .. }) => part.child(self.custom_editor_diff_body(custom.inline, cx)),
                 Some(diff) => part.child(self.diff_editor_body(diff, diff.modified_editor.as_ref().unwrap_or(editor), window, cx)),
-                None if self.playground_active() => part,
-                None if editor.document().scheme == super::modal_editor_group::PREFERENCES_EDITOR_SCHEME => part.children(preferences),
-                None if matches!(editor.document().scheme.as_str(), super::extension_editor::EXTENSION_EDITOR_SCHEME | super::welcome_page::WALKTHROUGH_SCHEME | super::disassembly_view::DISASSEMBLY_SCHEME) => part,
-                // A restored webview whose extension is unavailable shows its error (webview_panels.rs).
-                None if self.shows_webview(editor) && editor.document().open_error.is_none() => part.child(self.webview_editor_body(editor)),
-                None if self.editors.active_tab().is_some_and(|tab| tab.document().scheme == crate::notebook::NOTEBOOK_EDITOR_SCHEME) => part.child(self.notebook_editor_body(window, cx)),
-                None if self.editors.active_multi_diff().is_some() => part,
-                None if editor.document().scheme == TERMINAL_EDITOR_SCHEME => part.child(self.terminal_editor_body(editor, window, cx)),
-                None if editor.document().open_error.is_some() => part.child(self.editor_placeholder(cx)),
-                None => match (self.editors.active_merge(), secondary) {
-                    (Some(merge), _) => part.child(self.merge_editor_body(merge, window, cx)),
-                    (None, Some(secondary)) => part.child(self.side_by_side_body(secondary, editor, window, cx)),
-                    // The comment editor in it has the focus: it drew before the part, unfocused.
-                    (None, None) if self.editors.active().is_some_and(|active| !std::ptr::eq(active, editor)) => part.children(self.unicode_banner(editor, cx)).children(self.code_editor_area(editor, window, cx)),
-                    (None, None) => part.children(self.unicode_banner(editor, cx)).child(self.text_area(editor, window, cx).opacity(self.unfocused_editor_opacity(window))),
-                },
-            })
+                None => part,
+            });
+        if self.editors.active_diff().is_some() {
+            return part;
+        }
+        // The editor's borrow and `self`'s mutable ones alternate: each case returns before the next borrows
+        // either. The arms of one match would hold the editor's borrow over every `&mut self` call.
+        if self.playground_active() {
+            return part;
+        }
+        if editor.document().scheme == super::modal_editor_group::PREFERENCES_EDITOR_SCHEME {
+            return part.children(preferences);
+        }
+        if matches!(editor.document().scheme.as_str(), super::extension_editor::EXTENSION_EDITOR_SCHEME | super::welcome_page::WALKTHROUGH_SCHEME | super::disassembly_view::DISASSEMBLY_SCHEME) {
+            return part;
+        }
+        // A restored webview whose extension is unavailable shows its error (webview_panels.rs).
+        if self.shows_webview(editor) && editor.document().open_error.is_none() {
+            let shown_editor = (editor.document().scheme.clone(), editor.document().path.clone(), editor.model_id);
+            return part.child(self.webview_editor_body(&shown_editor, window, cx));
+        }
+        if self.editors.active_tab().is_some_and(|tab| tab.document().scheme == crate::notebook::NOTEBOOK_EDITOR_SCHEME) {
+            return part.child(self.notebook_editor_body(window, cx));
+        }
+        if self.editors.active_multi_diff().is_some() {
+            return part;
+        }
+        if editor.document().scheme == TERMINAL_EDITOR_SCHEME {
+            return part.child(self.terminal_editor_body(editor, window, cx));
+        }
+        if editor.document().open_error.is_some() {
+            return part.child(self.editor_placeholder(cx));
+        }
+        match (self.editors.active_merge(), secondary) {
+            (Some(merge), _) => part.child(self.merge_editor_body(merge, window, cx)),
+            (None, Some(secondary)) => part.child(self.side_by_side_body(secondary, editor, window, cx)),
+            // The comment editor in it has the focus: it drew before the part, unfocused.
+            (None, None) if self.editors.active().is_some_and(|active| !std::ptr::eq(active, editor)) => part.children(self.unicode_banner(editor, cx)).children(self.code_editor_area(editor, window, cx)),
+            (None, None) => part.children(self.unicode_banner(editor, cx)).child(self.text_area(editor, window, cx).opacity(self.unfocused_editor_opacity(window))),
+        }
     }
 
     /// breadcrumbsControl.ts `update`: no breadcrumbs for a resource without a file system provider (untitled, a
@@ -197,6 +222,7 @@ impl Workbench {
     fn tab_strip(&self, context: &OnceCell<KeyContext>, window: &Window, cx: &mut Context<Self>) -> Div {
         // multieditortabscontrol.css: .editor-actions is cursor default, its action items pointer (actionbar.css).
         // Centered above the strip's bottom border, as the tabs are.
+        self.refresh_tab_descriptions();
         let actions = self.editor_title_toolbar(context, window, cx).map(|actions| actions.debug_selector(|| "editor-tab-toolbar".into()).cursor_default().h(px(TAB_STRIP_HEIGHT - 1.)).px(px(4.)).gap(px(4.)));
         if self.wraps_tabs() && actions.is_none() {
             self.tab_wrap(self.editors.id).toolbar_width.set(0.);
@@ -416,28 +442,11 @@ impl Workbench {
     /// singleEditorTabsControl.ts `getVerbosity` over `workbench.editor.labelFormat`: the folder of a file, short as
     /// its name, medium as the workspace relative path, long as the whole path; an untitled editor's path.
     fn single_tab_description(&self, tab: &OpenEditor) -> Option<String> {
-        if tab.document().scheme != "file" || self.editors.diffs.contains_key(&tab.model_id) {
-            return self.untitled_description(tab);
+        let (verbosity, _) = tab_labels::label_config(self.setting("workbench.editor.labelFormat").as_str());
+        match self.file_description(tab, verbosity, &self.workspace_folders()) {
+            Some(description) => Some(description).filter(|description| !description.is_empty()),
+            None => self.untitled_description(tab),
         }
-        let document = tab.document();
-        let parent = document.path.parent()?;
-        let folders = self.workspace_folders();
-        let description = match self.setting("workbench.editor.labelFormat").as_str() {
-            Some("short") => parent.file_name()?.to_string_lossy().into_owned(),
-            Some("long") => self.tildify(parent),
-            _ => match folders.iter().find(|folder| parent.starts_with(folder)) {
-                Some(folder) => {
-                    let relative = parent.strip_prefix(folder).ok()?.to_string_lossy().into_owned();
-                    match (folders.len() > 1, relative.is_empty()) {
-                        (true, true) => folder.file_name()?.to_string_lossy().into_owned(),
-                        (true, false) => format!("{} \u{2022} {relative}", folder.file_name()?.to_string_lossy()),
-                        (false, _) => relative,
-                    }
-                }
-                None => self.tildify(parent),
-            },
-        };
-        Some(description).filter(|description| !description.is_empty())
     }
 
     /// floatingPanels.css: the floating part's `.content` clips the strip to its 7px corners (overflow hidden). GPUI
@@ -540,6 +549,15 @@ impl Workbench {
     /// the Fit minimum and flex growth for both pills and connected tabs.
     fn legacy_tab_sizing(&self) -> bool {
         self.setting("workbench.experimental.modernUI") == false
+    }
+
+    /// The tab bar of a row of tabs: the pinned tabs' or the others' with two bars, else the one bar.
+    pub(super) fn tab_bar(&self, upper: bool, wrapped: bool) -> TabBar {
+        match (wrapped, upper) {
+            (false, true) => TabBar::Pinned,
+            (false, false) if self.two_tab_bars() => TabBar::Unpinned,
+            _ => TabBar::All,
+        }
     }
 
     /// multiRowEditorTabsControl.ts `two-tab-bars`: `workbench.editor.pinnedTabsOnSeparateRow` with both sticky and
@@ -681,6 +699,7 @@ impl Workbench {
         let model_id = editor.model_id;
         let upper = matches!(row, TabRow::Upper { .. });
         let wrapped = matches!(row, TabRow::Upper { wrapped: true, .. } | TabRow::Main { wrapped: true, .. });
+        let bar = self.tab_bar(upper, wrapped);
         // tabs.css: a pill's 24px content sits in the tab's transparent border-block, 4px above it, 6px in the pinned
         // tabs' own bar and 2px in the bar below it (`two-tab-bars`).
         let pill_top = (!self.connected_editor_tabs()).then(|| match row {
@@ -751,10 +770,11 @@ impl Workbench {
                 // Clip only the painted name. Keep the editor's full name for the tab and screen reader.
                 None => label.min_w_0().overflow_hidden().child(div().min_w_0().overflow_hidden().text_ellipsis().child(self.editor_name(editor))),
             })
-            .children(self.untitled_description(editor).map(|description| {
+            // multiEditorTabsControl.ts `redrawTabLabel`: a compact sticky tab shows its icon alone, without a description.
+            .children((!compact).then(|| self.untitled_description(editor).or_else(|| self.tab_description(model_id))).flatten().map(|description| {
                 // iconlabel.css `.label-description`: 0.9em at 0.7 opacity (0.95 in light themes), 0.5em after the name.
                 let opacity = if self.theme.kind == ThemeKind::Light { 0.95 } else { 0.7 };
-                super::icon_label::label_description().opacity(opacity).child(description)
+                super::icon_label::label_description().debug_selector(move || format!("tab-description-{index}")).opacity(opacity).child(description)
             }));
         let tab_scheme = self.editors.editors[index].document().scheme.clone();
         let file_icon = match matches!(tab_scheme.as_str(), crate::notebook::NOTEBOOK_EDITOR_SCHEME | super::welcome_page::WALKTHROUGH_SCHEME) {
@@ -855,7 +875,7 @@ impl Workbench {
             })
             .children(lock)
             .children(badge)
-            .map(|tab| self.tab_drag_and_drop(tab, self.editors.id, index, cx))
+            .map(|tab| self.tab_drag_and_drop(tab, self.editors.id, bar, index, cx))
             .on_click(cx.listener(move |workbench, event: &gpui::ClickEvent, window, cx| {
                 // Enter or Space on the focused tab opens its editor with the focus.
                 if event.is_keyboard() {
@@ -864,6 +884,8 @@ impl Workbench {
                 let Some(index) = workbench.tab_index(model_id) else { return };
                 workbench.editors.activate(index);
                 if event.click_count() == 2 {
+                    // multiEditorTabsControl.ts: the tab stops its double click, which the tabs container takes for a new editor.
+                    cx.stop_propagation();
                     workbench.editors.pin(index);
                 }
                 workbench.editors_changed(cx);
@@ -898,12 +920,13 @@ impl Workbench {
                 };
                 tab.child(div().absolute().top(px(close_top)).right(px(close_right)).when(!(active || dirty || sticky || close_focused), |close| close.opacity(0.).group_hover(tab_group.clone(), |close| close.opacity(1.))).child(close))
             });
+        let drop_line = self.tab_drop_end_line(self.editors.id, bar, index, cx);
         let slot = || match (sticky_sizing, sizing) {
             (None, tab_scroll::TabWidth::Shrink) => div().h_full().flex_initial().min_w(px(80.)),
             _ => div().h_full().flex_none(),
         };
         if !active || pill {
-            return slot().child(tab);
+            return slot().relative().child(tab).children(drop_line);
         }
         // connectedEditorTabs.css: an active tab in the upper bar is not connected to the editor, only a 24px fill inset 2px.
         // multiEditorTabsControl.ts `--tab-border-bottom-color`: the theme's active border, the connected surface where it
@@ -920,7 +943,7 @@ impl Workbench {
                 .bg(editor_background)
                 .when_some(strokes.custom_active_border_top, |fill, color| fill.border_t_1().border_color(color))
                 .when_some(active_border, |fill, color| fill.child(div().absolute().bottom_0().left(px(4.)).right(px(4.)).h(px(1.)).bg(color)));
-            return slot().relative().child(fill).child(tab);
+            return slot().relative().child(fill).child(tab).children(drop_line);
         }
         // The fill starts in the part's top border row; its caps and shoulders are cornerRadius-medium plus the stroke.
         // connectedEditorTabs.css `--modern-ui-connected-tab-active-background`, its hover variant while hovered.
@@ -929,14 +952,34 @@ impl Workbench {
         let border = self.connected_tab_border();
         let radius = px(7.);
         let surface_bg = |piece: Div| piece.bg(surface).group_hover(tab_group.clone(), move |piece| piece.bg(hover_surface));
-        let shoulder = |piece: Div| surface_bg(piece.absolute().bottom_0().size(radius));
-        let strip_corner = || div().size_full().bg(self.tab_strip_background()).border_b_1().border_color(border);
+        // connectedEditorTabs.css: paint the shoulder outside a rounded hole, leaving the neighbor visible.
+        let shoulder = |piece: Div, left: bool| {
+            let curve = radius / 2.; // The existing square's border is clamped to half its side.
+            let shadow = move |color: Rgba| vec![gpui::BoxShadow {
+                color: color.into(),
+                offset: point(if left { -curve } else { curve }, -curve),
+                blur_radius: px(0.),
+                spread_radius: -curve,
+                inset: true,
+            }];
+            let radii = if left { gpui::Corners { bottom_right: curve, ..Default::default() } } else { gpui::Corners { bottom_left: curve, ..Default::default() } };
+            let widths = if left { gpui::Edges { bottom: px(1.), right: px(1.), ..Default::default() } } else { gpui::Edges { bottom: px(1.), left: px(1.), ..Default::default() } };
+            let stroke = canvas(|_, _, _| (), move |bounds, _, window, _| {
+                // The inset shadow covers the device pixels rather than rounding to the nearest edge.
+                let scale = window.scale_factor();
+                let bounds = Bounds::from_corners(bounds.origin.scale(scale).map(|v| px(v.0.floor() / scale)), bounds.bottom_right().scale(scale).map(|v| px(v.0.ceil() / scale)));
+                window.paint_quad(gpui::quad(bounds, radii, gpui::transparent_black(), widths, border, Default::default()));
+            }).size_full();
+            piece.absolute().bottom_0().size(radius).shadow(shadow(surface))
+                .when(hover_surface != surface, |piece| piece.group_hover(tab_group.clone(), move |piece| piece.shadow(shadow(hover_surface))))
+                .child(stroke)
+        };
         let TabRow::Main { first, clip, after_sticky, .. } = row else { unreachable!("the upper bar's tab returned above") };
         // connectedEditorTabs.css: the first tab's top left corner is the part's, square in compact density.
         let square_corner = first && self.compact_density();
         // connectedTabClipping.ts: a fill scrolled almost out of the bar is not drawn.
         if clip.hidden {
-            return slot().child(tab);
+            return slot().relative().child(tab).children(drop_line);
         }
         // A fill cut by the bar ends in a cap at the bar's edge, drawn over the label: at the start without its border
         // beside sticky tabs (`.connected-tab-left-clipped::before`), at the end 7px inside the bar before its shoulder
@@ -972,15 +1015,16 @@ impl Workbench {
             })
             // The first tab meets the part's own rounded corner, so it has no left shoulder; nor has one at the bar's start.
             // The shoulders overlap the fill by its stroke, so the fill's side border runs on into their curves.
-            .when(!first && !clip.left_edge, |tab| tab.child(shoulder(div().left(px(1.) - radius)).child(strip_corner().border_r_1().rounded_br(radius))))
+            .when(!first && !clip.left_edge, |tab| tab.child(shoulder(div().left(px(1.) - radius), true)))
             .child(tab)
             .when(clip.left > 0., |tab| tab.child(fill().left(px(clip.left)).w(radius).when(!after_sticky, |cap| cap.border_l_1()).rounded_tl(radius)))
             .when(clip.right > 0., |tab| {
                 tab.child(div().absolute().top_0().bottom_0().right(px(clip.right) - radius).w(radius).bg(self.tab_strip_background()))
                     .child(fill().right(px(clip.right)).w(radius).border_r_1().rounded_tr(radius))
             })
-            .child(shoulder(div().right(px(clip.right + 1.) - radius)).child(strip_corner().border_l_1().rounded_bl(radius)))
+            .child(shoulder(div().right(px(clip.right + 1.) - radius), false))
             .when_some(active_border, |tab, color| tab.child(div().absolute().bottom_0().left_0().right_0().h(px(1.)).bg(color)))
+            .children(drop_line)
     }
 
     /// connectedEditorTabs.css: an inactive tab's `.tab-fill` is inset 2px at the sides and reaches 1px below the tab, in
@@ -1440,6 +1484,10 @@ impl Workbench {
         let view_line_count = editor.view_line_count();
         // quickDiffWidget.ts `_fillBody`: `stickyScroll: { enabled: false }`.
         let sticky_scroll_lines = if self.quick_diff_editor_diff(editor).is_some() { 0 } else { self.sticky_scroll_lines(editor) };
+        // diffEditorItemTemplate.ts: a multi diff file's editor has no scrollbars or shadow, only the decorations
+        // ruler (`handleMouseWheel: false`), the list scrolls it.
+        let in_multi_diff = self.editors.multi_diff_side(editor.model_id).is_some();
+        let scroll_beyond_last_line = self.scroll_beyond_last_line(editor, in_multi_diff);
         let top_whitespace = self.editors.viewport.top_whitespace;
         let stop_rendering_line_after = self.stop_rendering_line_after;
         let (vertical_scrollbar_width, horizontal_scrollbar_height) = self.editor_scrollbar_sizes(editor);
@@ -1489,9 +1537,6 @@ impl Workbench {
         // A code editor of the tab without the focus (code_editors.rs) lays out, scrolls and takes presses as itself.
         let drawn = self.editors.drawn;
         let model_id = editor.model_id;
-        // diffEditorItemTemplate.ts: a multi diff file's editor has no scrollbars or shadow, only the decorations
-        // ruler (`handleMouseWheel: false`), the list scrolls it.
-        let in_multi_diff = self.editors.multi_diff_side(model_id).is_some();
         self.editor_accessibility(div().id(("text-area", editor.model_id as usize)), editor, window)
             .debug_selector(move || format!("text-area-{model_id}"))
             .flex_1()
@@ -1576,14 +1621,14 @@ impl Workbench {
                     move |bounds, window, cx| {
                         let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
                         let pixel_ratio = window.scale_factor();
-                        let minimap = minimap_enabled.then(|| minimap_info(width, height, metrics.content_left(), metrics.char_width, metrics.line_height, view_line_count, pixel_ratio, vertical_scrollbar_width, minimap_settings.layout));
+                        let minimap = minimap_enabled.then(|| minimap_info(width, height, metrics.content_left(), metrics.char_width, metrics.line_height, view_line_count, pixel_ratio, vertical_scrollbar_width, scroll_beyond_last_line, minimap_settings.layout));
                         // The margin and content right of a left minimap: pointer positions count from there.
                         let shift = px(minimap.as_ref().map_or(0., |minimap| minimap.margin_shift() as f32));
                         area_left.set(f32::from(bounds.left() + shift));
                         area_bounds.set(Bounds::from_corners(point(bounds.left() + shift, bounds.top()), bounds.bottom_right()).map(f32::from));
                         // editorOptions.ts: contentWidth = remainingWidth - minimapWidth.
                         let minimap_width = minimap.as_ref().map_or(0., |minimap| minimap.width as f32);
-                        let viewport = Viewport { width: width - metrics.content_left() - minimap_width, height, char_width: metrics.char_width, line_height: metrics.line_height, sticky_scroll_lines, top_whitespace, stop_rendering_line_after, vertical_scrollbar_width, horizontal_scrollbar_height };
+                        let viewport = Viewport { width: width - metrics.content_left() - minimap_width, height, char_width: metrics.char_width, line_height: metrics.line_height, sticky_scroll_lines, top_whitespace, stop_rendering_line_after, vertical_scrollbar_width, horizontal_scrollbar_height, scroll_beyond_last_line };
                         let minimap = minimap.map(|minimap| (minimap, pixel_ratio as f64));
                         let changed = laid_out.update(cx, |workbench, _| {
                             let mut changed = false;
@@ -1685,7 +1730,7 @@ impl Workbench {
                         })),
                     )
                     // testResultsOutput.ts `commonEditorOptions`: `overviewRulerLanes: 0` in a result message's editor.
-                    .when(!in_cell && editor.document().scheme != crate::testing::TEST_DATA_SCHEME && self.call_stack_frame(editor).is_none(), |area| area.child(div().debug_selector(move || format!("overview-ruler-{model_id}")).absolute().top_0().right_0().h_full().child(self.overview_ruler(editor).h_full())))
+                    .when(!in_cell && editor.document().scheme != crate::testing::TEST_DATA_SCHEME && self.call_stack_frame(editor).is_none(), |area| area.child(div().debug_selector(move || format!("overview-ruler-{model_id}")).absolute().top_0().right_0().h_full().child(self.overview_ruler(editor, scroll_beyond_last_line).h_full())))
                     .when(!in_multi_diff, |area| area.child(self.scrollbars_canvas(editor, metrics, drawn.is_none().then_some(group), cx).absolute().inset_0()))
                     // contextmenu.ts: a right press on the scrollbar (MouseTargetType.SCROLLBAR) shows the minimap menu.
                     .child(div().absolute().top_0().bottom_0().right_0().w(px(vertical_scrollbar_width)).on_mouse_down(
@@ -1894,8 +1939,14 @@ impl Workbench {
             };
             editor.saw_line_width(width);
         }
+        let model_id = editor.model_id;
+        let before_scroll = editor.scroll;
         let moved = editor.set_scroll(editor.scroll.top, editor.scroll.left, viewport);
+        let after_scroll = editor.scroll;
         let widened = editor.scroll_width(viewport) != scroll_width;
+        if moved {
+            self.record_clamped_diff_scroll(model_id, before_scroll, after_scroll);
+        }
         if (resized || moved) && self.editors.drawn.is_none() {
             self.host.send_visible_ranges(&self.editors);
         }
@@ -3088,10 +3139,12 @@ impl Workbench {
         let column_selection = self.active_editor_option(&COLUMN_SELECTION);
         let selects_block = self.active_editor_option(&DOUBLE_CLICK_SELECTS_BLOCK);
         let classifier = self.word_classifier(false).expect("text is clickable only with an editor open");
-        // viewController.ts `_hasMulticursorModifier` and `_hasNonMulticursorModifier`; `ctrlCmd` is Cmd on macOS.
-        let (multi_cursor, non_multi_cursor) = match self.multi_cursor_modifier_is_cmd() {
-            true => (modifiers.platform, modifiers.control || modifiers.alt),
-            false => (modifiers.alt, modifiers.control || modifiers.platform),
+        // viewController.ts `_hasMulticursorModifier` and `_hasNonMulticursorModifier`; `ctrlCmd` is Cmd on macOS, Ctrl
+        // elsewhere.
+        let (multi_cursor, non_multi_cursor) = match (self.multi_cursor_modifier_is_cmd(), crate::keybindings::OS) {
+            (true, crate::keybindings::Os::Macintosh) => (modifiers.platform, modifiers.control || modifiers.alt),
+            (true, _) => (modifiers.control, modifiers.alt || modifiers.platform),
+            (false, _) => (modifiers.alt, modifiers.control || modifiers.platform),
         };
         let editor = self.editors.active_mut().expect("text is clickable only with an editor open");
         let line = position.line;
@@ -3184,6 +3237,16 @@ impl Workbench {
         editor.document().scheme == crate::notebook::CELL_SCHEME || self.is_interactive_input(editor)
     }
 
+    /// `editor.scrollBeyondLastLine` with language overrides; false for editors upstream forces off
+    /// (peek, walkthrough, comment input, test results, notebook cells, multi-diff).
+    pub(super) fn scroll_beyond_last_line(&self, editor: &OpenEditor, in_multi_diff: bool) -> bool {
+        // diffEditorItemTemplate.ts: `scrollBeyondLastLine: false` in a multi diff file's editor.
+        if in_multi_diff || editor.forces_scroll_beyond_off() {
+            return false;
+        }
+        self.editor_option(editor, &SCROLL_BEYOND_LAST_LINE)
+    }
+
     /// `editor.scrollbar` `verticalScrollbarSize` and `horizontalScrollbarSize`. referencesWidget.ts and the hierarchy
     /// peeks, simpleCommentEditor.ts, walkThroughPart.ts and cellEditorOptions.ts pin the vertical size to 14.
     pub(super) fn editor_scrollbar_sizes(&self, editor: &OpenEditor) -> (f32, f32) {
@@ -3213,7 +3276,8 @@ impl Workbench {
         })
     }
 
-    fn overview_ruler(&self, editor: &OpenEditor) -> gpui::Canvas<()> {
+    /// `scroll_beyond_last_line`: the text area's, the same flag as `OpenEditor::scroll_height` and the minimap slider.
+    fn overview_ruler(&self, editor: &OpenEditor, scroll_beyond_last_line: bool) -> gpui::Canvas<()> {
         let line_count = editor.view_line_count();
         let [(mut highlight_lines, highlight), (mut read_lines, read_color), (mut write_lines, write_color)] = self.word_highlight_ruler_lines(editor);
         let mut bracket_lines = Vec::new();
@@ -3260,10 +3324,8 @@ impl Workbench {
         for (start, end, ..) in decoration_marks.iter_mut() {
             (*start, *end) = editor.view_lines_of(*start, *end);
         }
-        // diffEditorItemTemplate.ts: a multi diff file's editor has `overviewRulerBorder: false` and `scrollBeyondLastLine: false`.
+        // diffEditorItemTemplate.ts: a multi diff file's editor has `overviewRulerBorder: false`.
         let in_multi_diff = self.editors.multi_diff_side(editor.model_id).is_some();
-        // simpleCommentEditor.ts, referencesWidget.ts and testResultsOutput.ts also set `scrollBeyondLastLine: false`.
-        let scroll_beyond_last_line = !in_multi_diff && !is_comment_input(editor) && editor.peek_preview.is_none() && editor.document().scheme != crate::testing::TEST_DATA_SCHEME;
         let border = self.theme.color("editorOverviewRuler.border").filter(|_| !in_multi_diff);
         let background = self.overview_ruler_background(editor);
         // editorOptions.ts `computeLayout`: the overview ruler is as wide as the vertical scrollbar.
@@ -3663,11 +3725,16 @@ impl EditorMetrics {
         let font_id = text_system.resolve_font(&text_font);
         let advance = |c: char| text_system.advance(font_id, px(font_size), c).expect("a monospace font has ASCII glyphs").width.into();
         let max_digit_width = ('0'..='9').map(advance).fold(0., f32::max);
-        // fontMeasurements.ts measures U+FF4D, which the editor font lacks: shaping picks the fallback font.
-        let full_width = "\u{ff4d}";
-        let run = gpui::TextRun { len: full_width.len(), font: text_font, color: gpui::black(), background_color: None, underline: None, strikethrough: None };
-        let full_width_advance = f32::from(text_system.shape_line(full_width.into(), px(font_size), &[run], None).width);
-        crate::editor::set_full_width_columns(full_width_advance / advance('x'));
+        // The editor font lacks the chars below: shaping picks the fallback font for each.
+        let shaped = |text: &'static str| {
+            let run = gpui::TextRun { len: text.len(), font: text_font.clone(), color: gpui::black(), background_color: None, underline: None, strikethrough: None };
+            f32::from(text_system.shape_line(text.into(), px(font_size), &[run], None).width)
+        };
+        // fontMeasurements.ts measures U+FF4D for `typicalFullwidthCharacterWidth`.
+        crate::editor::set_full_width_columns(shaped("\u{ff4d}") / advance('x'));
+        // U+2705 stands in for every emoji, as the emoji font the fallback picks is monospaced; a decoration's
+        // content box takes its width (`decoration_types::ContentStyle::text_columns`).
+        crate::editor::set_emoji_columns(shaped("\u{2705}") / advance('x'));
         let digits = if line_numbers == LineNumbers::Off { 0 } else { line_count.to_string().len().max(min_chars) };
         EditorMetrics { font_family: family, font_weight: weight, font_size, line_height, char_width: advance('x'), line_numbers, line_numbers_width: (digits as f32 * max_digit_width).round(), decorations_width: DECORATIONS_WIDTH, glyph_margin: true }
     }
@@ -4556,7 +4623,7 @@ mod tests {
         }
         workbench.update_in(cx, |workbench, window, cx| _ = workbench.execute_command("workbench.action.pinEditor", vec![json!({ "editorIndex": 0 })], window, cx));
         cx.run_until_parked();
-        let builds = |draw: &dyn Fn(&Workbench, &mut gpui::Window, &mut gpui::Context<Workbench>), cx: &mut VisualTestContext| {
+        let builds = |draw: &dyn Fn(&mut Workbench, &mut gpui::Window, &mut gpui::Context<Workbench>), cx: &mut VisualTestContext| {
             workbench.update_in(cx, |workbench, window, cx| {
                 KEY_CONTEXT_BUILDS.with(|builds| builds.set(0));
                 draw(workbench, window, cx);

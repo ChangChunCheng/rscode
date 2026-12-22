@@ -194,7 +194,8 @@ impl Workbench {
         if matches!(target, MouseTarget::Widget) || in_triangle {
             let sticky = self.editors.active().is_none_or(|editor| self.hover_settings(editor).sticky);
             let complex = self.debug_hover.shown.as_ref().is_some_and(|shown| shown.value.has_children());
-            if sticky || complex || modifiers.platform {
+            // debugEditorContribution.ts `stopKey`.
+            if sticky || complex || crate::keybindings::ctrl_cmd(crate::keybindings::OS, modifiers) {
                 return;
             }
         }

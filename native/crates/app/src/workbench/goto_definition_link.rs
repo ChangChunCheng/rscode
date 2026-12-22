@@ -1,4 +1,4 @@
-//! goToDefinitionAtPosition.ts and clickLinkGesture.ts: with the trigger modifier (Cmd, or Alt when
+//! goToDefinitionAtPosition.ts and clickLinkGesture.ts: with the trigger modifier (Cmd, Ctrl off macOS, or Alt when
 //! `editor.multiCursorModifier` is `ctrlCmd`) the word under the mouse that has a definition is drawn as a link, its
 //! hover previews the definition's source, and a click goes to it (with the side-by-side modifier, to the side).
 
@@ -11,6 +11,7 @@ use super::Workbench;
 use super::content_hover::{Anchor, Part, PartContent, Participant};
 use super::goto_symbol::DEFINITION;
 use crate::editor::{OpenEditor, Position, Selection, char_column, expand_tabs, utf16_column};
+use crate::keybindings::{OS, Os, ctrl_cmd};
 use crate::language_features::Candidate;
 use crate::references_model::{Location, Range as DtoRange};
 
@@ -46,13 +47,16 @@ struct LinkDecoration {
     hover: Option<String>,
 }
 
+/// `createOptions` on `os`, `multi_cursor_is_ctrl_cmd` being `editor.multiCursorModifier` `ctrlCmd`.
+pub(super) fn link_modifiers_on(os: Os, multi_cursor_is_ctrl_cmd: bool, modifiers: Modifiers) -> (bool, bool) {
+    let ctrl_cmd = ctrl_cmd(os, modifiers);
+    if multi_cursor_is_ctrl_cmd { (modifiers.alt, ctrl_cmd) } else { (ctrl_cmd, modifiers.alt) }
+}
+
 impl Workbench {
-    /// clickLinkGesture.ts `createOptions` on macOS: the trigger and side-by-side modifiers.
+    /// clickLinkGesture.ts `createOptions`: the trigger and side-by-side modifiers.
     pub(super) fn link_modifiers(&self, modifiers: Modifiers) -> (bool, bool) {
-        match self.multi_cursor_modifier_is_cmd() {
-            true => (modifiers.alt, modifiers.platform),
-            false => (modifiers.platform, modifiers.alt),
-        }
+        link_modifiers_on(OS, self.multi_cursor_modifier_is_cmd(), modifiers)
     }
 
     /// `_onEditorMouseMove`; a move with a button held is a drag, which resets the gesture.

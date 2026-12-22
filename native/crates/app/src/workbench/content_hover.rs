@@ -285,9 +285,10 @@ impl Workbench {
         let show = match settings.enabled.as_str() {
             "on" => true,
             "off" => false,
-            // isTriggerModifierPressed: the modifier `editor.multiCursorModifier` leaves free.
+            // hoverUtils.ts `isTriggerModifierPressed`: the modifier `editor.multiCursorModifier` leaves free, Ctrl or Cmd
+            // on every OS.
             _ => match self.editor_option(editor, &MULTI_CURSOR_MODIFIER) == "alt" {
-                true => mouse.modifiers.platform,
+                true => mouse.modifiers.control || mouse.modifiers.platform,
                 false => mouse.modifiers.alt,
             },
         };

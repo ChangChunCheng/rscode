@@ -17,7 +17,7 @@ use files::user_data::FileUserDataProvider;
 use files::watcher::{Change, ChangeType, Watcher};
 use futures::StreamExt;
 use futures::channel::{mpsc, oneshot};
-use gpui::{Context, PromptLevel, Window};
+use gpui::{Context, MouseUpEvent, PromptLevel, Window};
 use serde_json::{Value, json};
 
 use super::Workbench;
@@ -172,13 +172,34 @@ impl Workbench {
 
     /// `editorService.openEditor({ resource: undefined, options: { pinned: true }, languageId })`: a new untitled model.
     pub(super) fn open_untitled(&mut self, language: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let path = (1..).map(|n| PathBuf::from(format!("Untitled-{n}"))).find(|path| self.editors.model("untitled", path).is_none()).expect("a free name");
-        let language = self.untitled_language(language);
-        let document = TextDocument::untitled(&path, "", language.as_deref(), &self.languages, &self.settings.lock().unwrap());
-        self.leave_locked_group("untitled", &path);
+        let document = self.untitled_document(language);
+        self.leave_locked_group("untitled", &document.path);
         self.editors.open(document, false);
         window.focus(&self.editor_focus, cx);
         self.editors_changed(cx);
+    }
+
+    /// multiEditorTabsControl.ts: a double click on the tabs container itself, which the tabs and the editor actions
+    /// stop, opens an untitled editor pinned at the end of `group`, the group given explicitly, so also a locked one.
+    pub(super) fn double_click_tabs_container(&mut self, group: u32, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.click_count != 2 {
+            return;
+        }
+        cx.stop_propagation();
+        self.activate_group(group);
+        let document = self.untitled_document(None);
+        self.editors.open(document, false);
+        let index = self.editors.active_index().expect("the untitled editor just opened");
+        self.editors.move_editor(index, self.editors.editors.len() - 1);
+        window.focus(&self.editor_focus, cx);
+        self.editors_changed(cx);
+    }
+
+    /// An empty untitled model with the first free `Untitled-N` name.
+    fn untitled_document(&self, language: Option<String>) -> TextDocument {
+        let path = (1..).map(|n| PathBuf::from(format!("Untitled-{n}"))).find(|path| self.editors.model("untitled", path).is_none()).expect("a free name");
+        let language = self.untitled_language(language);
+        TextDocument::untitled(&path, "", language.as_deref(), &self.languages, &self.settings.lock().unwrap())
     }
 
     /// untitledTextEditorService.ts `massageOptions` for a model without an associated file: `language`, else

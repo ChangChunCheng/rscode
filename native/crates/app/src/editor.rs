@@ -282,12 +282,18 @@ fn creation_indentation(lines: &[String], settings: &Settings, path: &Path, lang
     }
 }
 
-/// modelService.ts `_getEOL` and `_readModelOptions`: the language's `files.eol` when it is `\n` or `\r\n`, else LF
-/// as `auto` gives on macOS. textResourcePropertiesService.ts reads it with the resource too.
+/// modelService.ts `_getEOL` and `_readModelOptions`: the language's `files.eol` when it is `\n` or `\r\n`, else
+/// `\r\n` on Windows and `\n` on macOS/Linux for `auto`. textResourcePropertiesService.ts reads it with the resource too.
 fn default_eol(settings: &Settings, path: &Path, language_id: &str) -> &'static str {
+    default_eol_in(cfg!(windows), settings, path, language_id)
+}
+
+fn default_eol_in(windows: bool, settings: &Settings, path: &Path, language_id: &str) -> &'static str {
     let overrides = Overrides { resource: Some(path), override_identifier: Some(language_id) };
-    match settings.get_value(Some("files.eol"), &overrides) {
-        Some(eol) if eol == "\r\n" => "\r\n",
+    match settings.get_value(Some("files.eol"), &overrides).as_ref().and_then(serde_json::Value::as_str) {
+        Some("\r\n") => "\r\n",
+        Some("\n") => "\n",
+        _ if windows => "\r\n",
         _ => "\n",
     }
 }
@@ -709,6 +715,24 @@ pub fn set_full_width_columns(columns: f32) {
     FULL_WIDTH_COLUMNS.set(columns);
 }
 
+thread_local! {
+    /// The columns an emoji is drawn in, its advance in the fallback emoji font over the editor font's half-width
+    /// one, as the UI thread measured it (`EditorMetrics::measure`): two columns until it is measured, and never
+    /// under two, so a system without an emoji font keeps the width a terminal grid gives. An emoji font is
+    /// monospaced, so one emoji measures them all. Only a decoration's content box reads this
+    /// (`decoration_types::ContentStyle::text_columns`); the editor's own text keeps upstream's column math, where
+    /// `char_columns` already gives two columns to every char above U+FFFF, emoji among them.
+    static EMOJI_COLUMNS: Cell<f32> = const { Cell::new(2.) };
+}
+
+pub fn emoji_columns() -> f32 {
+    EMOJI_COLUMNS.get()
+}
+
+pub fn set_emoji_columns(columns: f32) {
+    EMOJI_COLUMNS.set(columns.max(2.));
+}
+
 /// The char index nearest to x `target` in columns, for a click on the text. The left one on a tie, as
 /// `LineLayout::position_at`: a zero-width char starts and ends at one x, and the caret goes before it.
 pub fn column_at_visible(line: &str, target: f32, tab_size: usize) -> usize {
@@ -823,6 +847,8 @@ pub struct OpenEditor {
     pub sticky: bool,
     /// The `$model<N>` id the text model gets, so the extension host sees a new editor per opened model.
     pub model_id: u32,
+    /// Activation order across all groups (`editorsObserver.ts`), independent of tab and group order.
+    pub last_active: u64,
     /// The cursors' selections, the primary one first (`CursorCollection`).
     pub selections: Vec<Selection>,
     pub cursor_changed: bool,
@@ -945,7 +971,7 @@ impl OpenEditor {
             let model = model.borrow();
             (model.version_id, word_wrap::WordWrap::new(&model.document.lines, model.document.too_large_for_tokenization))
         };
-        let mut editor = OpenEditor { seen_version, model, preview, sticky: false, model_id, selections: vec![Selection::default()], cursor_changed: false, last_added: 0, leftovers: Vec::new(), past_injections: None, column_select: None, selection_start: None, smart_select: None, cursor_states: Default::default(), highlights: Vec::new(), word_query: None, value_set_replacement: None, selection_anchor: None, folding: FoldingModel::default(), syntax_folding: false, folded_imports: false, folding_stale: false, sticky_model: Default::default(), folding_limit: folding::MAX_FOLDING_REGIONS_FOR_INDENT, folding_limited: None, sticky_outline: None, scroll: Scroll::default(), max_line_width: 0., view_zones: Vec::new(), snippet_session: None, auto_closed: Vec::new(), word_wrap, shaped_lines: RefCell::default(), text_decorations: Vec::new(), injected_text: Vec::new(), cursor_style_override: None, line_numbers_override: None, peek_preview: None };
+        let mut editor = OpenEditor { seen_version, model, preview, sticky: false, model_id, last_active: 0, selections: vec![Selection::default()], cursor_changed: false, last_added: 0, leftovers: Vec::new(), past_injections: None, column_select: None, selection_start: None, smart_select: None, cursor_states: Default::default(), highlights: Vec::new(), word_query: None, value_set_replacement: None, selection_anchor: None, folding: FoldingModel::default(), syntax_folding: false, folded_imports: false, folding_stale: false, sticky_model: Default::default(), folding_limit: folding::MAX_FOLDING_REGIONS_FOR_INDENT, folding_limited: None, sticky_outline: None, scroll: Scroll::default(), max_line_width: 0., view_zones: Vec::new(), snippet_session: None, auto_closed: Vec::new(), word_wrap, shaped_lines: RefCell::default(), text_decorations: Vec::new(), injected_text: Vec::new(), cursor_style_override: None, line_numbers_override: None, peek_preview: None };
         editor.refresh_highlights();
         editor.refresh_folding_ranges();
         editor
@@ -1113,6 +1139,9 @@ pub struct EditorGroup {
     pub view_states: view_state::ViewStates,
     /// The locked groups (editorGroupModel.ts `locked`).
     pub locked: HashSet<u32>,
+    /// The last EDITOR_OPEN (group, tab) since the workbench synchronized the editors.
+    pub opened_editor: Option<(u32, u32)>,
+    activation_order: u64,
     /// The group whose first editor just opened, which `workbench.editor.autoLockGroups` may lock.
     pub opened_first_editor: Option<u32>,
     /// `workbench.editor.enablePreview` is off: editorGroupView.ts `openEditor` pins every editor it opens.
@@ -1450,7 +1479,8 @@ impl EditorGroup {
     /// `replaceEditors`: the editor at `index` shows `model`, in the old editor's place in the tabs and the recency order.
     pub fn replace_model(&mut self, index: usize, model: SharedModel) {
         self.next_model_id += 1;
-        let editor = OpenEditor::of_model(model, self.editors[index].preview, self.next_model_id);
+        let mut editor = OpenEditor::of_model(model, self.editors[index].preview, self.next_model_id);
+        editor.last_active = self.editors[index].last_active;
         let (old, new) = (self.editors[index].model_id, editor.model_id);
         let shown = self.recent.first().copied();
         self.recent.iter_mut().filter(|id| **id == old).for_each(|id| *id = new);
@@ -1642,9 +1672,12 @@ impl EditorGroup {
         self.next_group_id += 1;
         let id = self.next_group_id;
         let mut group = GroupState { id, editors: Vec::new(), recent: Vec::new(), viewport: self.viewport, unicode_banner_closed: false, diff_part_width: Rc::default() };
-        if let Some(copy) = copy_active.then(|| self.copy_active()).flatten() {
+        if let Some(mut copy) = copy_active.then(|| self.copy_active()).flatten() {
             let source = self.active_tab().expect("copied from the active tab").model_id;
             self.copy_side_by_side(source, copy.model_id);
+            self.activation_order += 1;
+            copy.last_active = self.activation_order;
+            self.opened_editor = Some((id, copy.model_id));
             group.recent.push(copy.model_id);
             group.editors.push(copy);
             self.opened_first_editor = Some(id);
@@ -1870,6 +1903,9 @@ impl EditorGroup {
             }
         };
         self.activate(index);
+        if !is_panel_group(self.id) && !self.is_side_group(self.id) {
+            self.opened_editor = Some((self.id, self.editors[index].model_id));
+        }
         if self.editors.len() == 1 {
             self.opened_first_editor = Some(self.id);
         }
@@ -1892,12 +1928,51 @@ impl EditorGroup {
         let index = self.open_index(false);
         let id = editor.model_id;
         self.editors.insert(index, editor);
+        self.opened_editor = Some((self.id, id));
         if self.recent.is_empty() {
             self.activate(index);
             self.opened_first_editor = Some(self.id);
         } else {
             self.recent.insert(1, id);
+            self.mark_recent(index);
         }
+    }
+
+    /// Group activation also promotes its selected editor. Observe it at the workbench notification,
+    /// not in `activate_group`, since drawing an inactive group temporarily swaps it in too.
+    pub fn record_active_tab(&mut self) {
+        if let Some(index) = self.active_index() {
+            self.mark_recent(index);
+        }
+    }
+
+    /// Replay the restored group's editors oldest first, keeping the order from its own `mru`.
+    pub fn restore_group_recency(&mut self) {
+        let mut tabs: Vec<_> = self.editors.iter_mut().collect();
+        tabs.sort_unstable_by_key(|tab| tab.last_active);
+        for tab in tabs {
+            self.activation_order += 1;
+            tab.last_active = self.activation_order;
+        }
+    }
+
+    /// Records `index` in `group_id` as the next most recently active editor without changing focus.
+    pub fn mark_editor_recent(&mut self, group_id: u32, index: usize) {
+        self.activation_order += 1;
+        let order = self.activation_order;
+        let editors = match self.other_groups.iter_mut().find(|group| group.id == group_id) {
+            Some(group) => &mut group.editors,
+            None if self.id == group_id => &mut self.editors,
+            None => return,
+        };
+        if let Some(editor) = editors.get_mut(index) {
+            editor.last_active = order;
+        }
+    }
+
+    fn mark_recent(&mut self, index: usize) {
+        self.activation_order += 1;
+        self.editors[index].last_active = self.activation_order;
     }
 
     /// editorGroupModel.ts `setEditorActive`: an editor the group does not have changes nothing. A click or key can
@@ -1908,6 +1983,7 @@ impl EditorGroup {
         let shown = self.recent.first().copied();
         self.recent.retain(|recent| *recent != id);
         self.recent.insert(0, id);
+        self.mark_recent(index);
         self.shown_model_changed(shown);
     }
 
@@ -1940,8 +2016,16 @@ impl EditorGroup {
         }
         let uri = editor.document().uri_string();
         if let Some(state) = self.view_states.load(&uri) {
-            editor.restore_view_state(&state, self.viewport);
+            // The group's viewport may still hold the previous editor's `scrollBeyondLastLine`; clamp with this one's.
+            let viewport = Viewport { scroll_beyond_last_line: self.scroll_beyond_last_line(editor), ..self.viewport };
+            editor.restore_view_state(&state, viewport);
         }
+    }
+
+    /// `editor.scrollBeyondLastLine` for `editor` (with its language block); file restore has no forced-off kinds.
+    fn scroll_beyond_last_line(&self, editor: &OpenEditor) -> bool {
+        let Some(settings) = &self.disposed.settings else { return true };
+        crate::workbench::editor_options::SCROLL_BEYOND_LAST_LINE.read(&settings.lock().unwrap(), editor)
     }
 
     pub fn pin(&mut self, index: usize) {
@@ -2468,5 +2552,19 @@ mod tests {
         let editor = group.active_mut().unwrap();
         editor.move_to(Position::new(0, 4), false);
         assert_eq!(editor.highlights, [(0, 4..6), (0, 9..11)]);
+    }
+
+    #[test]
+    fn default_eol_uses_crlf_for_auto_on_windows_and_lf_elsewhere() {
+        let dir = std::env::temp_dir().join(format!("code-gpui-eol-auto-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("User")).unwrap();
+        std::fs::write(dir.join("User/settings.json"), r#"{ "files.eol": "auto", "[lf_lang]": { "files.eol": "\n" }, "[crlf_lang]": { "files.eol": "\r\n" } }"#).unwrap();
+        let settings = Settings::load(config::registry::Registry::core(), dir.join("User"), None);
+        let path = Path::new("Untitled-1");
+        assert_eq!(default_eol_in(true, &settings, path, "plaintext"), "\r\n");
+        assert_eq!(default_eol_in(false, &settings, path, "plaintext"), "\n");
+        assert_eq!(default_eol_in(true, &settings, path, "lf_lang"), "\n");
+        assert_eq!(default_eol_in(false, &settings, path, "crlf_lang"), "\r\n");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

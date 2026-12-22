@@ -1,7 +1,7 @@
 //! snippetController2.ts in the inputs that are code editors upstream and that the port draws itself (`snippet_input`): an
 //! inserted snippet's session, which follows the input's edits, and the moves between its placeholders. An input has one
 //! cursor, so the other placeholders of the current index take the text of the one it is in.
-// shortcut: a choice placeholder writes its first option and shows no list, for want of a suggest widget in these inputs; undoing an edit of a repeated placeholder ends the session.
+// shortcut: a choice placeholder writes its first option and shows no list, for want of a suggest widget in these inputs.
 
 use gpui::{Context, Window};
 use serde_json::json;
@@ -95,7 +95,7 @@ impl InputSnippet {
         let after = new.len() - caret;
         let (old_end, new_end) = match old.len().checked_sub(after) {
             Some(old_end) if old[old_end..] == new[caret..] => (old_end, caret),
-            _ if self.session.selections().len() > 1 => return None,
+            _ if self.session.selections().len() > 1 => return self.track_repeated_edit(&old, &new).then_some(()),
             _ => {
                 let same = old.iter().rev().zip(new.iter().rev()).take_while(|(old, new)| old == new).count();
                 (old.len() - same, new.len() - same)
@@ -119,6 +119,53 @@ impl InputSnippet {
             }
         }
         Some(())
+    }
+
+    /// Reconciles an undo or redo that changed every repeated placeholder of the current stop identically.
+    fn track_repeated_edit(&mut self, old: &[char], new: &[char]) -> bool {
+        let mut ranges: Vec<(usize, usize, Selection)> = self
+            .session
+            .selections()
+            .into_iter()
+            .map(|sel| (offset(&self.value, sel.anchor), offset(&self.value, sel.head), sel))
+            .collect();
+        ranges.sort_by_key(|(start, _, _)| *start);
+        let placeholder_len: usize = ranges.iter().map(|(start, end, _)| end - start).sum();
+        let Some(fixed_len) = old.len().checked_sub(placeholder_len) else { return false };
+        let Some(replaced_total) = new.len().checked_sub(fixed_len) else { return false };
+        if replaced_total % ranges.len() != 0 {
+            return false;
+        }
+        let each_len = replaced_total / ranges.len();
+        let mut old_pos = 0;
+        let mut new_pos = 0;
+        let mut replacement: Option<&[char]> = None;
+        for &(start, end, _) in &ranges {
+            let fixed = &old[old_pos..start];
+            if new_pos + fixed.len() > new.len() || &new[new_pos..new_pos + fixed.len()] != fixed {
+                return false;
+            }
+            new_pos += fixed.len();
+            if new_pos + each_len > new.len() {
+                return false;
+            }
+            let slice = &new[new_pos..new_pos + each_len];
+            match replacement {
+                Some(prev) if prev != slice => return false,
+                None => replacement = Some(slice),
+                _ => {}
+            }
+            new_pos += each_len;
+            old_pos = end;
+        }
+        if &old[old_pos..] != &new[new_pos..] {
+            return false;
+        }
+        let text: String = replacement.unwrap_or_default().iter().collect();
+        for (_, _, sel) in ranges.into_iter().rev() {
+            self.session.track(sel.anchor, sel.head, &text);
+        }
+        true
     }
 
     /// `next` and `prev`: the transforms of the placeholders being left, then the next ones' selection.
@@ -179,9 +226,23 @@ impl Workbench {
 
     /// An edit or caret move of an input, which its snippet session follows.
     pub(super) fn edit_input_box(&mut self, id: InputId, window: &mut Window, cx: &mut Context<Self>, edit: impl FnOnce(&mut InputBox)) -> crate::commands::Outcome {
-        let Some(snippet) = self.input_view_mut(id).snippet.take() else { return self.apply_input_edit(id, window, cx, edit) };
+        self.edit_input_box_then_select(id, None, window, cx, edit)
+    }
+
+    /// `edit_input_box`, then `selection` (chars) is selected. The running snippet tracks the edit with the caret
+    /// where the edit left it, after the inserted text, before the selection moves it.
+    pub(super) fn edit_input_box_then_select(&mut self, id: InputId, selection: Option<std::ops::Range<usize>>, window: &mut Window, cx: &mut Context<Self>, edit: impl FnOnce(&mut InputBox)) -> crate::commands::Outcome {
+        let snippet = self.input_view_mut(id).snippet.take();
         let mut followed = None;
-        let outcome = self.apply_input_edit(id, window, cx, |input| followed = snippet.follow(input, edit));
+        let outcome = self.apply_input_edit(id, window, cx, |input| {
+            match snippet {
+                Some(snippet) => followed = snippet.follow(input, edit),
+                None => edit(input),
+            }
+            if let Some(selection) = selection {
+                input.select(selection.start, selection.end);
+            }
+        });
         self.input_view_mut(id).snippet = followed;
         outcome
     }
