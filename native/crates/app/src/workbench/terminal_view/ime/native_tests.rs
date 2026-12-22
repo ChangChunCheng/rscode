@@ -38,6 +38,8 @@ struct Outcome {
     /// What the first pane got by the time the second was active.
     first_at_switch: Vec<String>,
     second_active: bool,
+    /// The input method's composition state when the input was collected: `None` when it could not be read.
+    composing_at_end: Option<bool>,
     second: Vec<String>,
 }
 
@@ -78,17 +80,18 @@ fn open_ime(hwnd: HWND) {
     }
 }
 
-/// The window's input context holds a composition string: the input method has not finished with it.
-fn composing(hwnd: HWND) -> bool {
+/// Whether the window's input context holds a composition string, the input method not finished with it; `None` when
+/// the context or the string cannot be read (`ImmGetCompositionStringW` returns a negative `IMM_ERROR_*`).
+fn composing(hwnd: HWND) -> Option<bool> {
     // SAFETY: a live window's HWND; a null buffer of length 0 asks only for the length; the context is released once.
     unsafe {
         let context = ImmGetContext(hwnd);
         if context.is_null() {
-            return false;
+            return None;
         }
         let length = ImmGetCompositionStringW(context, GCS_COMPSTR, std::ptr::null_mut(), 0);
         ImmReleaseContext(hwnd, context);
-        length > 0
+        (length >= 0).then_some(length > 0)
     }
 }
 
@@ -179,10 +182,11 @@ fn a_composition_stays_out_of_the_pane_a_click_moves_to() {
             // Collected once the Enter has reached the second pane and the input method holds no composition, so a
             // result it delivers for the first pane's composition has arrived by then.
             let until = deadline();
-            while (composing(hwnd) || !second_received.borrow().iter().any(|text| text == "\r")) && Instant::now() < until {
+            while (composing(hwnd) != Some(false) || !second_received.borrow().iter().any(|text| text == "\r")) && Instant::now() < until {
                 pause(cx, 50).await;
             }
-            *result.borrow_mut() = Some(Outcome { ready: true, composed, first_at_switch, second_active, second: second_received.take() });
+            let composing_at_end = composing(hwnd);
+            *result.borrow_mut() = Some(Outcome { ready: true, composed, first_at_switch, second_active, composing_at_end, second: second_received.take() });
             cx.update(|cx| cx.quit());
         })
         .detach();
@@ -198,6 +202,7 @@ fn a_composition_stays_out_of_the_pane_a_click_moves_to() {
         !outcome.first_at_switch.iter().any(|text| text.contains(composed.as_str())),
         "the input method committed before the switch; cancellation was not exercised: {outcome:?}"
     );
+    assert_eq!(outcome.composing_at_end, Some(false), "the input method's composition did not end, or could not be read: {outcome:?}");
     assert!(!outcome.second.iter().any(|text| text.contains(composed.as_str())), "the composition of the first pane reached the second: {outcome:?}");
     assert!(outcome.second.iter().all(|text| text.is_ascii()), "the second pane got composed text: {outcome:?}");
     assert!(outcome.second.iter().any(|text| text == "\r"), "the Enter after the switch did not reach the second pane: {outcome:?}");
