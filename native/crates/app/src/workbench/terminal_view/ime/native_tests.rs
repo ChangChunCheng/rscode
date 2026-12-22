@@ -26,6 +26,9 @@ use crate::terminal::ShellLaunchConfig;
 
 type Received = Rc<RefCell<Vec<String>>>;
 
+/// The longest a step waits for the window, the input method or a pane to answer.
+const WAIT: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Default)]
 struct Outcome {
     /// The first pane's composition before the click.
@@ -127,17 +130,32 @@ fn a_composition_stays_out_of_the_pane_a_click_moves_to() {
             pause(cx, 500).await;
             open_ime(hwnd);
             pause(cx, 300).await;
+            // Each step waits, up to `WAIT`, for what it needs rather than a fixed delay.
+            let deadline = || Instant::now() + WAIT;
             // ㄨˇ: 我, kept as the composition until Enter.
             key(u16::from(b'J'));
             key(u16::from(b'3'));
-            pause(cx, 800).await;
-            let composed = window.update(cx, |workbench, _, _| workbench.terminal_view.instance(first).unwrap().preedit.clone()).unwrap();
+            let (until, mut composed) = (deadline(), None);
+            while composed.is_none() && Instant::now() < until {
+                pause(cx, 50).await;
+                composed = window.update(cx, |workbench, _, _| workbench.terminal_view.instance(first).unwrap().preedit.clone()).unwrap();
+            }
             click(hwnd, scale, second_bounds.center());
-            pause(cx, 800).await;
-            let second_active = window.update(cx, |workbench, _, _| workbench.terminal_view.active_instance_id() == Some(second)).unwrap();
+            let (until, mut second_active) = (deadline(), false);
+            while !second_active && Instant::now() < until {
+                pause(cx, 50).await;
+                second_active = window.update(cx, |workbench, _, _| workbench.terminal_view.active_instance_id() == Some(second)).unwrap();
+            }
+            // A snapshot, not a record of the switch itself: a commit could still arrive later, which the checks on
+            // the second pane's input below catch.
             let first_at_switch = first_received.borrow().clone();
             key(VK_RETURN);
-            pause(cx, 800).await;
+            let until = deadline();
+            while !second_received.borrow().iter().any(|text| text == "\r") && Instant::now() < until {
+                pause(cx, 50).await;
+            }
+            // Room for a late composition result to land after the Enter.
+            pause(cx, 300).await;
             *result.borrow_mut() = Some(Outcome { composed, first_at_switch, second_active, second: second_received.take() });
             cx.update(|cx| cx.quit());
         })
