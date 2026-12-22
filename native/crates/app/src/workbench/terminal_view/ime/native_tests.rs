@@ -14,7 +14,7 @@ use gpui::{App, AppContext, Bounds, Pixels, Point, QuitMode, WindowBounds, Windo
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-use windows_sys::Win32::UI::Input::Ime::{IME_CMODE_NATIVE, ImmGetContext, ImmReleaseContext, ImmSetConversionStatus, ImmSetOpenStatus};
+use windows_sys::Win32::UI::Input::Ime::{GCS_COMPSTR, IME_CMODE_NATIVE, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetConversionStatus, ImmSetOpenStatus};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput, VK_RETURN,
@@ -31,6 +31,8 @@ const WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default)]
 struct Outcome {
+    /// Both panes painted, so the clicks have somewhere to land.
+    ready: bool,
     /// The first pane's composition before the click.
     composed: Option<String>,
     /// What the first pane got by the time the second was active.
@@ -76,6 +78,20 @@ fn open_ime(hwnd: HWND) {
     }
 }
 
+/// The window's input context holds a composition string: the input method has not finished with it.
+fn composing(hwnd: HWND) -> bool {
+    // SAFETY: a live window's HWND; a null buffer of length 0 asks only for the length; the context is released once.
+    unsafe {
+        let context = ImmGetContext(hwnd);
+        if context.is_null() {
+            return false;
+        }
+        let length = ImmGetCompositionStringW(context, GCS_COMPSTR, std::ptr::null_mut(), 0);
+        ImmReleaseContext(hwnd, context);
+        length > 0
+    }
+}
+
 #[test]
 #[ignore = "interactive Windows desktop with Microsoft Bopomofo; takes the mouse and the keyboard"]
 fn a_composition_stays_out_of_the_pane_a_click_moves_to() {
@@ -118,20 +134,30 @@ fn a_composition_stays_out_of_the_pane_a_click_moves_to() {
                 })
                 .unwrap();
             let pause = async |cx: &mut gpui::AsyncApp, ms| cx.background_executor().timer(Duration::from_millis(ms)).await;
-            pause(cx, 1500).await;
-            let (hwnd, scale, first_bounds, second_bounds) = window
-                .update(cx, |workbench, window, _| {
-                    let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window).unwrap().as_raw() else { unreachable!("GPUI on Windows has Win32 handles") };
-                    let bounds = &workbench.terminal_view.pane_bounds;
-                    (handle.hwnd.get() as HWND, window.scale_factor(), bounds[&first], bounds[&second])
-                })
-                .unwrap();
+            // Each step waits, up to `WAIT`, for what it needs rather than a fixed delay.
+            let deadline = || Instant::now() + WAIT;
+            // The panes record their bounds when they paint.
+            let (until, mut ready) = (deadline(), None);
+            while ready.is_none() && Instant::now() < until {
+                pause(cx, 50).await;
+                ready = window
+                    .update(cx, |workbench, window, _| {
+                        let bounds = &workbench.terminal_view.pane_bounds;
+                        let (first, second) = (*bounds.get(&first)?, *bounds.get(&second)?);
+                        let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window).unwrap().as_raw() else { unreachable!("GPUI on Windows has Win32 handles") };
+                        Some((handle.hwnd.get() as HWND, window.scale_factor(), first, second))
+                    })
+                    .unwrap();
+            }
+            let Some((hwnd, scale, first_bounds, second_bounds)) = ready else {
+                *result.borrow_mut() = Some(Outcome::default());
+                cx.update(|cx| cx.quit());
+                return;
+            };
             click(hwnd, scale, first_bounds.center());
             pause(cx, 500).await;
             open_ime(hwnd);
             pause(cx, 300).await;
-            // Each step waits, up to `WAIT`, for what it needs rather than a fixed delay.
-            let deadline = || Instant::now() + WAIT;
             // ㄨˇ: 我, kept as the composition until Enter.
             key(u16::from(b'J'));
             key(u16::from(b'3'));
@@ -150,13 +176,13 @@ fn a_composition_stays_out_of_the_pane_a_click_moves_to() {
             // the second pane's input below catch.
             let first_at_switch = first_received.borrow().clone();
             key(VK_RETURN);
+            // Collected once the Enter has reached the second pane and the input method holds no composition, so a
+            // result it delivers for the first pane's composition has arrived by then.
             let until = deadline();
-            while !second_received.borrow().iter().any(|text| text == "\r") && Instant::now() < until {
+            while (composing(hwnd) || !second_received.borrow().iter().any(|text| text == "\r")) && Instant::now() < until {
                 pause(cx, 50).await;
             }
-            // Room for a late composition result to land after the Enter.
-            pause(cx, 300).await;
-            *result.borrow_mut() = Some(Outcome { composed, first_at_switch, second_active, second: second_received.take() });
+            *result.borrow_mut() = Some(Outcome { ready: true, composed, first_at_switch, second_active, second: second_received.take() });
             cx.update(|cx| cx.quit());
         })
         .detach();
@@ -164,6 +190,7 @@ fn a_composition_stays_out_of_the_pane_a_click_moves_to() {
     done.store(true, Ordering::SeqCst);
     let outcome = outcome.take().expect("the run ended before the check");
     eprintln!("{outcome:?}");
+    assert!(outcome.ready, "the terminal panes did not paint within {WAIT:?}");
     let composed = outcome.composed.clone().expect("Microsoft Bopomofo composed nothing in the first pane: is it the active input method?");
     assert!(outcome.second_active, "the click did not make the second pane active: {outcome:?}");
     // Committing on the click, into the first pane, is right too, but leaves no composition for the switch to cancel.
