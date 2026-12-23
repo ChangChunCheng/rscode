@@ -1,7 +1,8 @@
 //! Opt-in native Windows checks of terminal input (gpui_platform_windows `fast::input_target`). Each opens a real
 //! window; the composition checks take the mouse and the keyboard for a few seconds and need Microsoft Bopomofo, the
-//! paste check sends `WM_PASTE` and puts the clipboard back afterwards. On an interactive, unlocked desktop:
-//! `port/tools/checks/cargo-test -p app ime::native_tests --ignored`.
+//! paste check sends `WM_PASTE` and puts the clipboard back afterwards. One at a time, as each centers a window of the
+//! same size, on an interactive, unlocked desktop:
+//! `port/tools/checks/cargo-test -p app ime::native_tests --ignored --test-threads=1`.
 
 use std::cell::RefCell;
 use std::path::Path;
@@ -14,10 +15,11 @@ use gpui::{App, AppContext, AsyncApp, Bounds, Pixels, Point, QuitMode, WindowBou
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardFormatNameW, GetClipboardSequenceNumber, OpenClipboard};
 use windows_sys::Win32::UI::Input::Ime::{GCS_COMPSTR, IME_CMODE_NATIVE, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetConversionStatus, ImmSetOpenStatus};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput, VK_RETURN,
+    MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput, VK_RETURN, VK_SPACE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetForegroundWindow, GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN, SendMessageW, WM_PASTE, WindowFromPoint};
 
@@ -53,6 +55,13 @@ fn key(hwnd: HWND, vk: u16) {
 fn type_wu(hwnd: HWND) {
     key(hwnd, u16::from(b'J'));
     key(hwnd, u16::from(b'3'));
+}
+
+/// ㄅㄚ and the first tone in Microsoft Bopomofo: a composition other than `type_wu`'s (八).
+fn type_ba(hwnd: HWND) {
+    key(hwnd, u16::from(b'1'));
+    key(hwnd, u16::from(b'8'));
+    key(hwnd, VK_SPACE);
 }
 
 /// A left click at `at`, in the window's logical pixels, only while the test's window is the one at that point.
@@ -290,7 +299,7 @@ fn a_terminal_composes_after_a_click_from_a_composing_field() {
         wait_until(cx, run, |workbench, window| workbench.focused_input(window) == Some(InputId::TerminalFind)).await;
         open_ime(run.hwnd);
         pause(cx, 300).await;
-        type_wu(run.hwnd);
+        type_ba(run.hwnd);
         let mut field_composed = None;
         wait_until(cx, run, |workbench, _| {
             field_composed = workbench.input_view(InputId::TerminalFind).marked.is_some().then(|| workbench.terminal_view.find.input.value.clone());
@@ -325,24 +334,81 @@ fn a_terminal_composes_after_a_click_from_a_composing_field() {
     let field = outcome.field_composed.clone().expect("Microsoft Bopomofo composed nothing in the find field: is it the active input method?");
     assert!(outcome.terminal_focused, "the click did not focus the terminal: {outcome:?}");
     assert!(!outcome.field_mark_after_switch, "the find field still holds a composition mark: {outcome:?}");
-    assert!(!outcome.received.iter().any(|text| text.contains(field.as_str()) && !outcome.terminal_composed.as_deref().is_some_and(|own| text.contains(own))), "the field's composition reached the terminal: {outcome:?}");
     let composed = outcome.terminal_composed.clone().expect("the terminal did not compose after the switch");
+    assert!(!composed.contains(field.as_str()) && !field.contains(composed.as_str()), "the field and the terminal composed the same text, so a leak cannot be told apart: {outcome:?}");
+    assert!(!outcome.received.iter().any(|text| text.contains(field.as_str())), "the field's composition reached the terminal: {outcome:?}");
     assert_eq!(outcome.composing_at_end, Some(false), "the input method's composition did not end, or could not be read: {outcome:?}");
-    assert!(outcome.received.iter().any(|text| text.contains(composed.as_str())), "Enter did not commit the terminal's composition: {outcome:?}");
+    assert_eq!(outcome.received.concat(), composed, "Enter did not commit the terminal's composition exactly once: {outcome:?}");
+}
+
+/// The clipboard formats a snapshot of GPUI's `ClipboardItem` puts back whole: text, the formats Windows makes from it,
+/// and GPUI's own metadata beside it.
+const RESTORABLE: [u32; 4] = [1 /* CF_TEXT */, 7 /* CF_OEMTEXT */, 13 /* CF_UNICODETEXT */, 16 /* CF_LOCALE */];
+const RESTORABLE_NAMES: [&str; 2] = ["GPUI internal text hash", "GPUI internal metadata"];
+
+/// The formats on the clipboard that a `ClipboardItem` cannot restore, by name or id; `Err` when it cannot be opened.
+fn unrestorable_formats(hwnd: HWND) -> Result<Vec<String>, ()> {
+    // SAFETY: a live window's HWND opens the clipboard, closed once below; EnumClipboardFormats and
+    // GetClipboardFormatNameW run while it is open, the name into a local buffer of the length given.
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return Err(());
+        }
+        let mut others = Vec::new();
+        let mut format = 0;
+        loop {
+            format = EnumClipboardFormats(format);
+            if format == 0 {
+                break;
+            }
+            let mut name = [0u16; 128];
+            let length = GetClipboardFormatNameW(format, name.as_mut_ptr(), name.len() as i32);
+            let name = String::from_utf16_lossy(&name[..length.max(0) as usize]);
+            if !RESTORABLE.contains(&format) && !RESTORABLE_NAMES.contains(&name.as_str()) {
+                others.push(if name.is_empty() { format.to_string() } else { name });
+            }
+        }
+        CloseClipboard();
+        Ok(others)
+    }
+}
+
+/// Empties the clipboard, as it was before the check when it held nothing.
+fn empty_clipboard(hwnd: HWND) {
+    // SAFETY: a live window's HWND opens the clipboard, emptied while open and closed once.
+    unsafe {
+        if OpenClipboard(hwnd) != 0 {
+            EmptyClipboard();
+            CloseClipboard();
+        }
+    }
+}
+
+fn clipboard_sequence() -> u32 {
+    // SAFETY: GetClipboardSequenceNumber takes no arguments.
+    unsafe { GetClipboardSequenceNumber() }
 }
 
 #[derive(Debug, Default)]
 struct NativePaste {
     focused: bool,
+    /// Formats the clipboard held that the check could not have put back: it did not run.
+    unrestorable: Vec<String>,
     /// The terminal's input after a `WM_PASTE` of a copied file.
     pasted: Vec<String>,
+    /// After a `WM_PASTE` of a copied file beside empty text.
+    pasted_beside_empty_text: Vec<String>,
     /// After a `WM_PASTE` whose clipboard another copy replaced before the deferred paste ran.
     after_change: Vec<String>,
+    /// Whether the clipboard was put back: not when something else copied during the check.
+    restored: bool,
 }
 
-/// `WM_PASTE` of a clipboard holding a copied file and no text pastes the file's path, as the Paste command does, and
-/// pastes nothing when the clipboard changes before the deferred paste runs. The platform reads the machine's clipboard;
-/// the workbench's file list is the test pasteboard of `clipboard.rs`, so both are written.
+/// `WM_PASTE` of a clipboard holding a copied file and no text, or empty text, pastes the file's path, as the Paste
+/// command does, and pastes nothing when the clipboard changes before the deferred paste runs. The platform reads the
+/// machine's clipboard; the workbench's file list is the test pasteboard of `clipboard.rs`, so both are written. The
+/// check runs only on a clipboard it can put back whole (empty, or text), and puts it back only if nothing else copied
+/// meanwhile; a run that dies midway leaves its file list there.
 #[test]
 #[ignore = "Windows desktop session; writes the clipboard and puts it back"]
 fn a_platform_paste_of_a_copied_file_pastes_its_path() {
@@ -352,11 +418,16 @@ fn a_platform_paste_of_a_copied_file_pastes_its_path() {
     let path_of = |file: &Path| crate::editor_history::file_path(&crate::editor_history::file_uri_string(file)).unwrap().to_string_lossy().into_owned();
     let (path_a, path_b) = (path_of(&a), path_of(&b));
     let outcome = run_native(1, async move |cx, run| {
-        let copy = |file: &Path, cx: &mut AsyncApp| {
+        // Returns the clipboard's sequence number after the write.
+        let copy = |file: &Path, beside_empty_text: bool, cx: &mut AsyncApp| {
             cx.update(|cx| {
-                cx.write_clipboard_format(FILE_FORMAT, crate::editor_history::file_uri_string(file).into_bytes(), false);
+                if beside_empty_text {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+                }
+                cx.write_clipboard_format(FILE_FORMAT, crate::editor_history::file_uri_string(file).into_bytes(), beside_empty_text);
                 crate::clipboard::write_resources(&[file.to_path_buf()], cx);
-            })
+            });
+            clipboard_sequence()
         };
         // Focused by the workbench, not a click: the check sends the window a message and no desktop input.
         run.window.update(cx, |workbench, window, cx| window.focus(&workbench.terminal_view.focus, cx)).unwrap();
@@ -364,29 +435,46 @@ fn a_platform_paste_of_a_copied_file_pastes_its_path() {
             return NativePaste::default();
         }
         pause(cx, 300).await;
+        let unrestorable = match unrestorable_formats(run.hwnd) {
+            Ok(formats) => formats,
+            Err(()) => vec!["(the clipboard could not be opened)".into()],
+        };
+        if !unrestorable.is_empty() {
+            return NativePaste { focused: true, unrestorable, ..NativePaste::default() };
+        }
         let saved = cx.update(|cx| cx.read_from_clipboard());
         let received = run.received[0].clone();
-        copy(&a, cx);
+        copy(&a, false, cx);
         paste_message(run.hwnd);
         wait_until(cx, run, |_, _| !received.borrow().is_empty()).await;
         let pasted = received.take();
-        copy(&a, cx);
+        copy(&a, true, cx);
+        paste_message(run.hwnd);
+        wait_until(cx, run, |_, _| !received.borrow().is_empty()).await;
+        let pasted_beside_empty_text = received.take();
+        copy(&a, false, cx);
         paste_message(run.hwnd);
         // Before the deferred paste runs: nothing has yielded to the executor since the message.
-        copy(&b, cx);
+        let ours = copy(&b, false, cx);
         pause(cx, 1000).await;
         let after_change = received.take();
-        cx.update(|cx| match saved {
-            Some(saved) => cx.write_to_clipboard(saved),
-            None => cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new())),
-        });
-        NativePaste { focused: true, pasted, after_change }
+        let restored = clipboard_sequence() == ours;
+        if restored {
+            match saved {
+                Some(saved) => cx.update(|cx| cx.write_to_clipboard(saved)),
+                None => empty_clipboard(run.hwnd),
+            }
+        }
+        NativePaste { focused: true, unrestorable, pasted, pasted_beside_empty_text, after_change, restored }
     });
     std::fs::remove_dir_all(&dir).unwrap();
     eprintln!("{outcome:?}");
     let outcome = outcome.expect("the terminal pane did not paint in time");
     assert!(outcome.focused, "the terminal did not take the focus");
-    assert_eq!(outcome.pasted, [path_a], "WM_PASTE did not paste the copied file's path");
+    assert!(outcome.unrestorable.is_empty(), "the clipboard holds formats the check could not put back, so it did not run; copy some text first: {:?}", outcome.unrestorable);
+    assert_eq!(outcome.pasted, [path_a.clone()], "WM_PASTE did not paste the copied file's path");
+    assert_eq!(outcome.pasted_beside_empty_text, [path_a], "WM_PASTE did not paste the copied file's path beside empty text");
     assert!(!outcome.after_change.iter().any(|text| text.contains(&path_b)), "the deferred paste read a clipboard copied after WM_PASTE: {outcome:?}");
     assert!(outcome.after_change.is_empty(), "a paste went through after the clipboard changed: {outcome:?}");
+    assert!(outcome.restored, "something else copied during the check, so the clipboard was left as it was");
 }
