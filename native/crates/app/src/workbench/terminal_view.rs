@@ -2037,17 +2037,18 @@ impl Workbench {
 
     /// terminal.clipboard.contribution.ts `paste`: the clipboard's text, else the path of the first resource copied to
     /// it when that is a file, else the empty string, which `_paste` still focuses the terminal for. The text is
-    /// `readText`'s, the clipboard's text alone: not GPUI's `ClipboardItem::text`, which gives the paths of files
-    /// copied in another program, run together, when there is no text.
+    /// `readText`'s, the clipboard's text alone. A difference (port/notes.md): with neither, the first file another
+    /// program copied (the shell's file list, GPUI's `ExternalPaths`), from the same read as the text, where upstream's
+    /// `readResources` reads only `code/file-list`; GPUI's `ClipboardItem::text` would run all of their paths together.
     fn paste_clipboard_into_terminal(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
-        let mut text: String = cx
-            .read_from_clipboard()
-            .map(|item| item.entries().iter().filter_map(|entry| if let gpui::ClipboardEntry::String(string) = entry { Some(string.text.as_str()) } else { None }).collect())
-            .unwrap_or_default();
-        if text.is_empty()
-            && let Some(path) = crate::clipboard::first_file_resource(cx)
-        {
-            text = path.to_string_lossy().into_owned();
+        let item = cx.read_from_clipboard();
+        let entries = item.as_ref().map_or(&[][..], |item| item.entries());
+        let mut text: String = entries.iter().filter_map(|entry| if let gpui::ClipboardEntry::String(string) = entry { Some(string.text.as_str()) } else { None }).collect();
+        if text.is_empty() {
+            let shell_file = || entries.iter().find_map(|entry| if let gpui::ClipboardEntry::ExternalPaths(paths) = entry { paths.paths().first().cloned() } else { None });
+            if let Some(path) = crate::clipboard::first_file_resource(cx).or_else(shell_file) {
+                text = path.to_string_lossy().into_owned();
+            }
         }
         self.paste_into_terminal(id, text, window, cx)
     }

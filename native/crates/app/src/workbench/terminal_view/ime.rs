@@ -911,8 +911,8 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(*received.borrow(), ["\x1b[200~a\rb\x1b[201~"]);
         assert_eq!(preedit(&workbench, id, cx).as_deref(), Some("한"));
-        // Files another program copied are not text (`readText`): GPUI's `ClipboardItem::text` would run their paths
-        // together.
+        // Files another program copied are not text (`readText`), where GPUI's `ClipboardItem::text` would run their
+        // paths together: with no `code/file-list`, the first of them is the file pasted, as before (port/notes.md).
         let dir = std::env::temp_dir().join(format!("rscode-ime-paste-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let shell_files = gpui::ExternalPaths([dir.join("x.txt"), dir.join("y.txt")].into_iter().collect());
@@ -920,7 +920,8 @@ mod tests {
         received.borrow_mut().clear();
         cx.update(|window, cx| ime.paste(ClipboardItem::new_string(String::new()), window, cx));
         cx.run_until_parked();
-        assert_eq!(*received.borrow(), ["\x1b[200~\x1b[201~"], "no text and no file in `code/file-list`: the empty paste");
+        let first = dir.join("x.txt").to_string_lossy().into_owned();
+        assert_eq!(*received.borrow(), [format!("\x1b[200~{first}\x1b[201~")], "the first file another program copied, alone");
         // A clipboard without text pastes the first file copied to it in the Explorer.
         cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
         workbench.update(cx, |_, cx| crate::clipboard::write_resources(&[dir.join("a.png")], cx));
