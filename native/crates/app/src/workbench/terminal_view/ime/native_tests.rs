@@ -332,7 +332,8 @@ fn a_terminal_composes_after_a_click_from_a_composing_field() {
     assert!(outcome.terminal_focused, "the click did not focus the terminal: {outcome:?}");
     assert!(!outcome.field_mark_after_switch, "the find field still holds a composition mark: {outcome:?}");
     let composed = outcome.terminal_composed.clone().expect("the terminal did not compose after the switch");
-    assert!(!composed.contains(field.as_str()) && !field.contains(composed.as_str()), "the field and the terminal composed the same text, so a leak cannot be told apart: {outcome:?}");
+    assert!(!field.contains(composed.as_str()), "the field and the terminal composed the same text, so a leak cannot be told apart: {outcome:?}");
+    assert!(!composed.contains(field.as_str()), "the field's composition reached the terminal's composition: {outcome:?}");
     assert!(!outcome.received.iter().any(|text| text.contains(field.as_str())), "the field's composition reached the terminal: {outcome:?}");
     assert_eq!(outcome.composing_at_end, Some(false), "the input method's composition did not end, or could not be read: {outcome:?}");
     assert_eq!(outcome.received.concat(), composed, "Enter did not commit the terminal's composition exactly once: {outcome:?}");
