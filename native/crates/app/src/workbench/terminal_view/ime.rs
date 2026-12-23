@@ -912,6 +912,9 @@ mod tests {
         cx.write_to_clipboard(ClipboardItem { entries: vec![gpui::ClipboardEntry::ExternalPaths(shell_files)] });
         let first = dir.join("x.txt").to_string_lossy().into_owned();
         assert_eq!(paste(cx), [format!("\x1b[200~{first}\x1b[201~")], "the first file another program copied, alone");
+        // The shell's file is taken from the first read, before `code/file-list`, which a later clipboard may have put.
+        workbench.update(cx, |_, cx| crate::clipboard::write_resources(&[dir.join("later.txt")], cx));
+        assert_eq!(paste(cx), [format!("\x1b[200~{first}\x1b[201~")], "the shell's file over a `code/file-list` read after it");
         // A clipboard without text pastes the first file copied to it in the Explorer.
         cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
         workbench.update(cx, |_, cx| crate::clipboard::write_resources(&[dir.join("a.png")], cx));
