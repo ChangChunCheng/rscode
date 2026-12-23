@@ -511,12 +511,16 @@ impl WindowsWindowInner {
         // clipboard has not changed (`fast::input_target`), counted from before this read.
         let sequence = crate::fast::input_target::clipboard_sequence();
         let item = read_from_clipboard();
-        // Text the clipboard holds but could not give (another program has it open): no paste, as for any handler,
-        // rather than the recipient's file fallback in place of the text.
-        if recipient.1.is_some()
-            && item.as_ref().is_none_or(|item| item.text().is_none())
-            && crate::fast::input_target::clipboard_has_text()
-        {
+        // Text the clipboard holds but could not give (another program has it open, or that format alone failed): no
+        // paste, as for any handler, rather than the recipient's file fallback or the item's file paths in place of
+        // the text. Read by its entry: `ClipboardItem::text` is `None` for empty text and gives paths when no text was
+        // read.
+        let read_text = item.as_ref().is_some_and(|item| {
+            item.entries()
+                .iter()
+                .any(|entry| matches!(entry, ClipboardEntry::String(_)))
+        });
+        if recipient.1.is_some() && !read_text && crate::fast::input_target::clipboard_has_text() {
             return None;
         }
         let item = match item {
