@@ -523,6 +523,11 @@ impl WindowsWindowInner {
         if recipient.1.is_some() && !read_text && crate::fast::input_target::clipboard_has_text() {
             return None;
         }
+        // The item and the format query above are of one clipboard: another copy in between could let a refused item
+        // through or refuse a good one, so nothing is pasted then.
+        if recipient.1.is_some() && crate::fast::input_target::clipboard_sequence() != sequence {
+            return None;
+        }
         let item = match item {
             Some(item) => item,
             None if recipient.1.is_some() => ClipboardItem::new_string(String::new()),
