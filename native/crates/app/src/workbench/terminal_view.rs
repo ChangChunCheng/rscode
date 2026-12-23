@@ -2036,15 +2036,14 @@ impl Workbench {
     }
 
     /// terminal.clipboard.contribution.ts `paste`: the clipboard's text, else the path of the first resource copied to
-    /// it when that is a file, else the empty string, which `_paste` still focuses the terminal for.
+    /// it when that is a file, else the empty string, which `_paste` still focuses the terminal for. The text is
+    /// `readText`'s, the clipboard's text alone: not GPUI's `ClipboardItem::text`, which gives the paths of files
+    /// copied in another program, run together, when there is no text.
     fn paste_clipboard_into_terminal(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
-        let text = cx.read_from_clipboard().and_then(|item| item.text());
-        self.paste_text_or_file_into_terminal(id, text, window, cx)
-    }
-
-    /// `paste` after reading the clipboard's text: else the first file copied to it, else the empty string.
-    fn paste_text_or_file_into_terminal(&mut self, id: u32, text: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
-        let mut text = text.unwrap_or_default();
+        let mut text: String = cx
+            .read_from_clipboard()
+            .map(|item| item.entries().iter().filter_map(|entry| if let gpui::ClipboardEntry::String(string) = entry { Some(string.text.as_str()) } else { None }).collect())
+            .unwrap_or_default();
         if text.is_empty()
             && let Some(path) = crate::clipboard::first_file_resource(cx)
         {

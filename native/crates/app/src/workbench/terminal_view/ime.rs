@@ -264,8 +264,10 @@ impl InputHandler for TerminalIme {
     /// A platform paste (Windows `WM_PASTE`) takes the terminal's own paste, as `workbench.action.terminal.paste`
     /// does (terminal.clipboard.contribution.ts `_paste`): the multi-line warning, then bracketed paste per
     /// `terminal.integrated.ignoreBracketedPasteMode`. Typed text refuses line breaks and sends no paste brackets.
-    fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut App) {
-        let text = item.text();
+    /// A platform paste (Windows `WM_PASTE`) is the Paste command's: the clipboard read when it is delivered, text then
+    /// the first copied file. The platform hands a terminal pane an empty item (gpui_platform_windows
+    /// `fast::input_target`), so the paste has one source.
+    fn paste(&mut self, _: ClipboardItem, window: &mut Window, cx: &mut App) {
         let _ = self.workbench.update(cx, |workbench, cx| {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             if !workbench.terminal_view.ime_in_window(self.id, self.generation, window) {
@@ -278,7 +280,7 @@ impl InputHandler for TerminalIme {
             if !self.current(instance) || instance.waiting_on_exit || instance.exit_code.is_some() {
                 return;
             }
-            drop(workbench.paste_text_or_file_into_terminal(self.id, text, window, cx));
+            drop(workbench.paste_clipboard_into_terminal(self.id, window, cx));
         });
     }
 
@@ -900,17 +902,27 @@ mod tests {
             let colors = crate::terminal::colors::TerminalColors::new(&workbench.theme);
             workbench.terminal_view.instance_mut(id).unwrap().process(b"\x1b[?2004h", &colors);
         });
+        // The platform hands the terminal an empty item: the paste reads the clipboard as the Paste command does.
+        cx.write_to_clipboard(ClipboardItem::new_string("a\nb".into()));
         cx.update(|window, cx| {
             ime.replace_and_mark_text_in_range(None, "한", None, window, cx);
-            ime.paste(ClipboardItem::new_string("a\nb".into()), window, cx);
+            ime.paste(ClipboardItem::new_string(String::new()), window, cx);
         });
         cx.run_until_parked();
         assert_eq!(*received.borrow(), ["\x1b[200~a\rb\x1b[201~"]);
         assert_eq!(preedit(&workbench, id, cx).as_deref(), Some("한"));
-        // A clipboard without text pastes the first file copied to it, as the Paste command does (the platform
-        // hands the terminal an empty item then).
+        // Files another program copied are not text (`readText`): GPUI's `ClipboardItem::text` would run their paths
+        // together.
         let dir = std::env::temp_dir().join(format!("rscode-ime-paste-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let shell_files = gpui::ExternalPaths([dir.join("x.txt"), dir.join("y.txt")].into_iter().collect());
+        cx.write_to_clipboard(ClipboardItem { entries: vec![gpui::ClipboardEntry::ExternalPaths(shell_files)] });
+        received.borrow_mut().clear();
+        cx.update(|window, cx| ime.paste(ClipboardItem::new_string(String::new()), window, cx));
+        cx.run_until_parked();
+        assert_eq!(*received.borrow(), ["\x1b[200~\x1b[201~"], "no text and no file in `code/file-list`: the empty paste");
+        // A clipboard without text pastes the first file copied to it in the Explorer.
+        cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
         workbench.update(cx, |_, cx| crate::clipboard::write_resources(&[dir.join("a.png")], cx));
         received.borrow_mut().clear();
         cx.update(|window, cx| ime.paste(ClipboardItem::new_string(String::new()), window, cx));

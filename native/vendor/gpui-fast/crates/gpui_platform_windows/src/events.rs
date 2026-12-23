@@ -505,36 +505,13 @@ impl WindowsWindowInner {
     fn handle_paste_msg(self: &Rc<Self>) -> Option<isize> {
         let recipient = self.with_input_handler(|handler| crate::fast::input_target::recipient(handler))?;
         recipient.0?;
-        // A recipient that names a target (a terminal pane) reads the clipboard's other formats itself, as its paste
-        // command does, so it gets an empty item for a clipboard without text. An item without text (none, an
-        // empty string, an image) leaves it to read the clipboard at delivery, so the paste goes on only while the
-        // clipboard has not changed (`fast::input_target`), counted from before this read.
-        let sequence = crate::fast::input_target::clipboard_sequence();
-        let item = read_from_clipboard();
-        // Text the clipboard holds but could not give (another program has it open, or that format alone failed): no
-        // paste, as for any handler, rather than the recipient's file fallback or the item's file paths in place of
-        // the text. Read by its entry: `ClipboardItem::text` is `None` for empty text and gives paths when no text was
-        // read.
-        let read_text = item.as_ref().is_some_and(|item| {
-            item.entries()
-                .iter()
-                .any(|entry| matches!(entry, ClipboardEntry::String(_)))
-        });
-        if recipient.1.is_some() && !read_text && crate::fast::input_target::clipboard_has_text() {
-            return None;
-        }
-        // The item and the format query above are of one clipboard: another copy in between could let a refused item
-        // through or refuse a good one, so nothing is pasted then.
-        if recipient.1.is_some() && crate::fast::input_target::clipboard_sequence() != sequence {
-            return None;
-        }
-        let item = match item {
-            Some(item) => item,
-            None if recipient.1.is_some() => ClipboardItem::new_string(String::new()),
-            None => return None,
+        // A recipient that names a target (a terminal pane) reads the clipboard itself when the paste is delivered,
+        // text and files in one read, as its Paste command does, so it gets an empty item and no snapshot that could
+        // disagree with that read (`fast::input_target`).
+        let item = match recipient.1 {
+            Some(_) => ClipboardItem::new_string(String::new()),
+            None => read_from_clipboard()?,
         };
-        let asked = (recipient.1.is_some() && item.text().is_none_or(|text| text.is_empty()))
-            .then_some(sequence);
 
         // WM_PASTE can be sent while App is mutably borrowed, so defer both the query and the edit
         // and check that the original field still has focus before pasting (`fast::input_target`:
@@ -545,10 +522,6 @@ impl WindowsWindowInner {
                 let Some(this) = this.upgrade() else { return };
                 this.with_input_handler(|handler| {
                     if crate::fast::input_target::recipient(handler) == recipient
-                        && crate::fast::input_target::clipboard_unchanged(
-                            asked,
-                            crate::fast::input_target::clipboard_sequence(),
-                        )
                         && handler.query_accepts_focused_text_input()
                     {
                         handler.paste(item);
