@@ -506,10 +506,14 @@ impl WindowsWindowInner {
         let recipient = self.with_input_handler(|handler| crate::fast::input_target::recipient(handler))?;
         recipient.0?;
         // A recipient that names a target (a terminal pane) reads the clipboard's other formats itself, as its paste
-        // command does, so it gets an empty item for a clipboard without text (`fast::input_target`).
-        let item = match read_from_clipboard() {
-            Some(item) => item,
-            None if recipient.1.is_some() => ClipboardItem::new_string(String::new()),
+        // command does, so it gets an empty item for a clipboard without text, delivered only while the clipboard
+        // has not changed (`fast::input_target`).
+        let (item, asked) = match read_from_clipboard() {
+            Some(item) => (item, None),
+            None if recipient.1.is_some() => (
+                ClipboardItem::new_string(String::new()),
+                Some(crate::fast::input_target::clipboard_sequence()),
+            ),
             None => return None,
         };
 
@@ -522,6 +526,10 @@ impl WindowsWindowInner {
                 let Some(this) = this.upgrade() else { return };
                 this.with_input_handler(|handler| {
                     if crate::fast::input_target::recipient(handler) == recipient
+                        && crate::fast::input_target::clipboard_unchanged(
+                            asked,
+                            crate::fast::input_target::clipboard_sequence(),
+                        )
                         && handler.query_accepts_focused_text_input()
                     {
                         handler.paste(item);
