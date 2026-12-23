@@ -503,26 +503,25 @@ impl WindowsWindowInner {
     }
 
     fn handle_paste_msg(self: &Rc<Self>) -> Option<isize> {
-        let recipient = self.with_input_handler(|handler| crate::fast::input_target::recipient(handler))?;
-        recipient.0?;
-        // A recipient that names a target still gets the clipboard it can read, and one with no entries when it reads
-        // none (a clipboard of formats GPUI does not read, or one held open elsewhere), as its own `paste` may read
-        // the clipboard's other formats; the default `paste` inserts nothing for that item (`fast::input_target`).
-        let item = match read_from_clipboard() {
-            Some(item) => item,
-            None if recipient.1.is_some() => ClipboardItem { entries: Vec::new() },
-            None => return None,
-        };
+        let (focus_id, accepts) = self.with_input_handler(|handler| {
+            (handler.focus_id(), handler.accepts_platform_paste())
+        })?;
+        // A handler that takes no platform paste (a terminal pane: its paste is its Paste command's) leaves
+        // WM_PASTE to DefWindowProc, the clipboard unread.
+        if !accepts {
+            return None;
+        }
+        let focus_id = focus_id?;
+        let item = read_from_clipboard()?;
 
         // WM_PASTE can be sent while App is mutably borrowed, so defer both the query and the edit
-        // and check that the original field still has focus before pasting (`fast::input_target`:
-        // and is still the same recipient of that focus).
+        // and check that the original field still has focus before pasting.
         let this = Rc::downgrade(self);
         self.executor
             .spawn(async move {
                 let Some(this) = this.upgrade() else { return };
                 this.with_input_handler(|handler| {
-                    if crate::fast::input_target::recipient(handler) == recipient
+                    if handler.focus_id() == Some(focus_id)
                         && handler.query_accepts_focused_text_input()
                     {
                         handler.paste(item);

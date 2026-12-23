@@ -3,21 +3,15 @@
 //!
 //! Upstream tells input fields apart by `PlatformInputHandler::focus_id`. A
 //! view can register several recipients under one focus handle, as the
-//! terminal's panes do, and name each with `InputHandler::input_target`. Two
-//! things then outlive the handler they started on:
-//!
-//! - an IME composition: Win32 keeps it open on the window's input context
-//!   while GPUI replaces the handler at the next frame, so its result would be
-//!   committed into the next recipient. It is cancelled before a handler for
-//!   another recipient is installed, when either recipient names a target: a
-//!   terminal pane's composition must not reach another pane or another field,
-//!   nor another field's composition a terminal. Fields named by their focus
-//!   alone keep upstream's handling. The cancel runs while the window holds no
-//!   handler, so the messages it sends reach none.
-//! - `WM_PASTE`, which `handle_paste_msg` defers: it pastes only if the handler
-//!   at delivery is the same recipient, target included. A recipient that names
-//!   a target gets an item even when the clipboard reads as nothing, one with no
-//!   entries, for a `paste` of its own that reads other formats.
+//! terminal's panes do, and name each with `InputHandler::input_target`. An
+//! IME composition then outlives the handler it started on: Win32 keeps it
+//! open on the window's input context while GPUI replaces the handler at the
+//! next frame, so its result would be committed into the next recipient. It is
+//! cancelled before a handler for another recipient is installed, when either
+//! recipient names a target: a terminal pane's composition must not reach
+//! another pane or another field, nor another field's composition a terminal.
+//! Fields named by their focus alone keep upstream's handling. The cancel runs
+//! while the window holds no handler, so the messages it sends reach none.
 
 use std::cell::Cell;
 
@@ -32,7 +26,7 @@ use crate::{WindowsWindowInner, events::ImeContext};
 /// The focus and target of an input handler.
 pub(crate) type Recipient = (Option<FocusId>, Option<u128>);
 
-pub(crate) fn recipient(handler: &PlatformInputHandler) -> Recipient {
+fn recipient(handler: &PlatformInputHandler) -> Recipient {
     (handler.focus_id(), handler.input_target())
 }
 

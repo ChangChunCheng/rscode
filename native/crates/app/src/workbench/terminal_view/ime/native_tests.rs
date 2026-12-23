@@ -105,7 +105,7 @@ fn composing(hwnd: HWND) -> Option<bool> {
 }
 
 /// `WM_PASTE` to the window, as an accessibility tool or another program sends it. Synchronous: the window procedure
-/// has queued its deferred paste when this returns.
+/// has handled it when this returns.
 fn paste_message(hwnd: HWND) {
     // SAFETY: a live window's HWND; WM_PASTE takes no parameters.
     unsafe { SendMessageW(hwnd, WM_PASTE, 0, 0) };
@@ -338,59 +338,25 @@ fn a_terminal_composes_after_a_click_from_a_composing_field() {
     assert_eq!(outcome.received.concat(), composed, "Enter did not commit the terminal's composition exactly once: {outcome:?}");
 }
 
-/// What the paste check saw, without the clipboard's contents: they are the machine's and stay out of test output.
-#[derive(Debug, Default)]
-struct NativePaste {
-    focused: bool,
-    /// The clipboard's text holds a line break, which the multi-line warning, refused in tests, would hold back.
-    refused_line_break: bool,
-    /// Whether the clipboard held text, which the paste must give, else the copied file's path.
-    clipboard_had_text: bool,
-    pastes: usize,
-    /// The one paste was the clipboard's text, or the file's path when there was none.
-    matched: bool,
-}
-
-/// `WM_PASTE` to a terminal pane takes the Paste command's paste: the clipboard's text, else the first file copied in
-/// the Explorer (`code/file-list`). The check writes no clipboard: the machine's is read as it is, and the file list is
-/// the test pasteboard of `clipboard.rs`. It reports no clipboard contents, only whether the paste matched them.
+/// `WM_PASTE` to a focused terminal pane pastes nothing: the terminal pastes through its Paste command alone, and the
+/// message reaches it from any program. The check writes no clipboard, and the machine's is never read into its output.
 #[test]
 #[ignore = "Windows desktop session; sends WM_PASTE"]
-fn a_platform_paste_takes_the_terminal_paste_command_s_paste() {
-    let dir = std::env::temp_dir().join(format!("rscode-native-paste-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("a.txt");
-    let path = crate::editor_history::file_path(&crate::editor_history::file_uri_string(&file)).unwrap().to_string_lossy().into_owned();
+fn a_platform_paste_does_not_reach_a_terminal() {
     let outcome = run_native(1, async move |cx, run| {
         // Focused by the workbench, not a click: the check sends the window a message and no desktop input.
         let _ = run.window.update(cx, |workbench, window, cx| window.focus(&workbench.terminal_view.focus, cx));
         if !wait_until(cx, run, |workbench, window| workbench.terminal_view.focus.is_focused(window)).await {
-            return NativePaste::default();
+            return None;
         }
         pause(cx, 300).await;
-        let clipboard_text: String = cx.update(|cx| {
-            crate::clipboard::write_resources(&[file.clone()], cx);
-            cx.read_from_clipboard()
-                .map(|item| item.entries().iter().filter_map(|entry| if let gpui::ClipboardEntry::String(string) = entry { Some(string.text.clone()) } else { None }).collect())
-                .unwrap_or_default()
-        });
-        let clipboard_had_text = !clipboard_text.is_empty();
-        if clipboard_text.contains(['\n', '\r']) {
-            return NativePaste { focused: true, refused_line_break: true, clipboard_had_text, ..NativePaste::default() };
-        }
-        let expected = if clipboard_had_text { clipboard_text } else { path };
         let received = run.received[0].clone();
         paste_message(run.hwnd);
-        wait_until(cx, run, |_, _| !received.borrow().is_empty()).await;
-        let pasted = received.take();
-        NativePaste { focused: true, refused_line_break: false, clipboard_had_text, pastes: pasted.len(), matched: pasted == [expected] }
+        pause(cx, 1000).await;
+        let pastes = received.take().len();
+        Some(pastes)
     });
-    std::fs::remove_dir_all(&dir).unwrap();
     eprintln!("{outcome:?}");
-    let outcome = outcome.expect("the terminal pane did not paint in time");
-    assert!(outcome.focused, "the terminal did not take the focus");
-    assert!(!outcome.refused_line_break, "the clipboard's text holds a line break; copy one line, or nothing");
-    assert_eq!(outcome.pastes, 1, "WM_PASTE did not paste once: {outcome:?}");
-    let source = if outcome.clipboard_had_text { "the clipboard's text" } else { "the copied file's path" };
-    assert!(outcome.matched, "WM_PASTE did not paste {source}, as the Paste command does");
+    let pastes = outcome.expect("the terminal pane did not paint in time").expect("the terminal did not take the focus");
+    assert_eq!(pastes, 0, "WM_PASTE reached the terminal's process");
 }

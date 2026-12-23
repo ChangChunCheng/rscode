@@ -252,8 +252,7 @@ impl InputHandler for TerminalIme {
     }
 
     /// The panes share the view's focus handle, so the platform tells this pane's session apart by it: Windows
-    /// cancels a composition left open by another pane or session, and pastes only into the pane that got `WM_PASTE`
-    /// (gpui_platform_windows `fast::input_target`).
+    /// cancels a composition left open by another pane or session (gpui_platform_windows `fast::input_target`).
     fn input_target(&self) -> Option<u128> {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         return Some(u128::from(self.id) << 64 | u128::from(self.generation));
@@ -261,28 +260,15 @@ impl InputHandler for TerminalIme {
         return Some(u128::from(self.id));
     }
 
-    /// A platform paste (Windows `WM_PASTE`) takes the terminal's own paste, as `workbench.action.terminal.paste`
-    /// does (terminal.clipboard.contribution.ts `_paste`): the multi-line warning, then bracketed paste per
-    /// `terminal.integrated.ignoreBracketedPasteMode`. Typed text refuses line breaks and sends no paste brackets.
-    /// A platform paste (Windows `WM_PASTE`) is the Paste command's: the clipboard read when it is delivered, text then
-    /// the first copied file. The item, the platform's earlier snapshot (none at all for a clipboard of `code/file-list`
-    /// alone, gpui_platform_windows `fast::input_target`), is left unread, so the paste has the command's source.
-    fn paste(&mut self, _: ClipboardItem, window: &mut Window, cx: &mut App) {
-        let _ = self.workbench.update(cx, |workbench, cx| {
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            if !workbench.terminal_view.ime_in_window(self.id, self.generation, window) {
-                return;
-            }
-            if !self.focused(workbench, window) {
-                return;
-            }
-            let Some(instance) = workbench.terminal_view.instance(self.id) else { return };
-            if !self.current(instance) || instance.waiting_on_exit || instance.exit_code.is_some() {
-                return;
-            }
-            drop(workbench.paste_clipboard_into_terminal(self.id, window, cx));
-        });
+    /// A terminal pastes only through its Paste command (terminal.clipboard.contribution.ts `paste`), a keybinding or
+    /// menu the user chose: a message another program sends (Windows `WM_PASTE`) pastes nothing, as before the terminal
+    /// took input through the platform, and the clipboard is not read for it.
+    fn accepts_platform_paste(&self) -> bool {
+        false
     }
+
+    /// Never typed text: the default would insert the clipboard as if typed (see `accepts_platform_paste`).
+    fn paste(&mut self, _: ClipboardItem, _: &mut Window, _: &mut App) {}
 
     fn text_for_range(&mut self, _: Range<usize>, _: &mut Option<Range<usize>>, _: &mut Window, _: &mut App) -> Option<String> {
         None
@@ -890,26 +876,33 @@ mod tests {
         assert_eq!(target(7, 3), target(7, 3));
     }
 
-    /// A platform paste (Windows `WM_PASTE`) is the terminal's paste (terminal.clipboard.contribution.ts `_paste`):
-    /// line breaks become carriage returns inside the paste brackets the shell asked for, where typed text refuses
-    /// them, and a composition on screen stays.
+    /// A terminal takes no platform paste (Windows `WM_PASTE`), and its Paste command (terminal.clipboard.contribution.ts
+    /// `paste` and `_paste`) pastes the clipboard's text, line breaks as carriage returns inside the paste brackets the
+    /// shell asked for, else one file's path, with a composition on screen kept.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[gpui::test]
-    fn a_platform_paste_takes_the_terminal_paste(cx: &mut gpui::TestAppContext) {
+    fn the_paste_command_pastes_and_a_platform_paste_does_not(cx: &mut gpui::TestAppContext) {
         let (workbench, cx, mut ime, received) = preedit_terminal(cx);
         let id = ime.id;
         workbench.update(cx, |workbench, _| {
             let colors = crate::terminal::colors::TerminalColors::new(&workbench.theme);
             workbench.terminal_view.instance_mut(id).unwrap().process(b"\x1b[?2004h", &colors);
         });
-        // The platform hands the terminal an empty item: the paste reads the clipboard as the Paste command does.
+        assert!(!ime.accepts_platform_paste());
         cx.write_to_clipboard(ClipboardItem::new_string("a\nb".into()));
         cx.update(|window, cx| {
             ime.replace_and_mark_text_in_range(None, "한", None, window, cx);
-            ime.paste(ClipboardItem::new_string(String::new()), window, cx);
+            ime.paste(ClipboardItem::new_string("typed".into()), window, cx);
         });
         cx.run_until_parked();
-        assert_eq!(*received.borrow(), ["\x1b[200~a\rb\x1b[201~"]);
+        assert!(received.borrow().is_empty(), "a platform paste pastes nothing");
+        let paste = |cx: &mut gpui::VisualTestContext| {
+            received.borrow_mut().clear();
+            cx.update(|window, cx| workbench.update(cx, |workbench, cx| drop(workbench.paste_clipboard_into_terminal(id, window, cx))));
+            cx.run_until_parked();
+            received.take()
+        };
+        assert_eq!(paste(cx), ["\x1b[200~a\rb\x1b[201~"]);
         assert_eq!(preedit(&workbench, id, cx).as_deref(), Some("한"));
         // Files another program copied are not text (`readText`), where GPUI's `ClipboardItem::text` would run their
         // paths together: with no `code/file-list`, the first of them is the file pasted, as before (port/notes.md).
@@ -917,28 +910,22 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let shell_files = gpui::ExternalPaths([dir.join("x.txt"), dir.join("y.txt")].into_iter().collect());
         cx.write_to_clipboard(ClipboardItem { entries: vec![gpui::ClipboardEntry::ExternalPaths(shell_files)] });
-        received.borrow_mut().clear();
-        cx.update(|window, cx| ime.paste(ClipboardItem::new_string(String::new()), window, cx));
-        cx.run_until_parked();
         let first = dir.join("x.txt").to_string_lossy().into_owned();
-        assert_eq!(*received.borrow(), [format!("\x1b[200~{first}\x1b[201~")], "the first file another program copied, alone");
+        assert_eq!(paste(cx), [format!("\x1b[200~{first}\x1b[201~")], "the first file another program copied, alone");
         // A clipboard without text pastes the first file copied to it in the Explorer.
         cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
         workbench.update(cx, |_, cx| crate::clipboard::write_resources(&[dir.join("a.png")], cx));
-        received.borrow_mut().clear();
-        cx.update(|window, cx| ime.paste(ClipboardItem::new_string(String::new()), window, cx));
-        cx.run_until_parked();
         let copied = crate::editor_history::file_path(&crate::editor_history::file_uri_string(&dir.join("a.png"))).unwrap();
-        assert_eq!(*received.borrow(), [format!("\x1b[200~{}\x1b[201~", copied.to_string_lossy())]);
+        assert_eq!(paste(cx), [format!("\x1b[200~{}\x1b[201~", copied.to_string_lossy())]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The panes share a focus handle, so the platform keeps a composition or a deferred paste to its pane and
-    /// session by `input_target` (gpui_platform_windows `fast::input_target`); a stale handler pastes nothing.
+    /// The panes share a focus handle, so the platform keeps a composition to its pane and session by `input_target`
+    /// (gpui_platform_windows `fast::input_target`).
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[gpui::test]
     fn each_pane_and_session_is_its_own_input_target(cx: &mut gpui::TestAppContext) {
-        let (workbench, cx, mut ime, received) = preedit_terminal(cx);
+        let (workbench, cx, ime, _) = preedit_terminal(cx);
         let id = ime.id;
         let (other, next_session) = cx.update(|window, cx| {
             workbench.update(cx, |workbench, cx| {
@@ -952,8 +939,5 @@ mod tests {
         });
         assert_ne!(ime.input_target(), other.input_target(), "another pane");
         assert_ne!(ime.input_target(), next_session.input_target(), "the same pane after a switch away and back");
-        cx.update(|window, cx| ime.paste(ClipboardItem::new_string("ls".into()), window, cx));
-        cx.run_until_parked();
-        assert!(received.borrow().is_empty(), "the session that got the paste has ended");
     }
 }
