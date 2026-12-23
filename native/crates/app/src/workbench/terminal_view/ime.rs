@@ -265,7 +265,7 @@ impl InputHandler for TerminalIme {
     /// does (terminal.clipboard.contribution.ts `_paste`): the multi-line warning, then bracketed paste per
     /// `terminal.integrated.ignoreBracketedPasteMode`. Typed text refuses line breaks and sends no paste brackets.
     fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut App) {
-        let Some(text) = item.text() else { return };
+        let text = item.text();
         let _ = self.workbench.update(cx, |workbench, cx| {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             if !workbench.terminal_view.ime_in_window(self.id, self.generation, window) {
@@ -278,7 +278,7 @@ impl InputHandler for TerminalIme {
             if !self.current(instance) || instance.waiting_on_exit || instance.exit_code.is_some() {
                 return;
             }
-            drop(workbench.paste_into_terminal(self.id, text, window, cx));
+            drop(workbench.paste_text_or_file_into_terminal(self.id, text, window, cx));
         });
     }
 
@@ -907,6 +907,17 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(*received.borrow(), ["\x1b[200~a\rb\x1b[201~"]);
         assert_eq!(preedit(&workbench, id, cx).as_deref(), Some("한"));
+        // A clipboard without text pastes the first file copied to it, as the Paste command does (the platform
+        // hands the terminal an empty item then).
+        let dir = std::env::temp_dir().join(format!("rscode-ime-paste-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        workbench.update(cx, |_, cx| crate::clipboard::write_resources(&[dir.join("a.png")], cx));
+        received.borrow_mut().clear();
+        cx.update(|window, cx| ime.paste(ClipboardItem::new_string(String::new()), window, cx));
+        cx.run_until_parked();
+        let copied = crate::editor_history::file_path(&crate::editor_history::file_uri_string(&dir.join("a.png"))).unwrap();
+        assert_eq!(*received.borrow(), [format!("\x1b[200~{}\x1b[201~", copied.to_string_lossy())]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The panes share a focus handle, so the platform keeps a composition or a deferred paste to its pane and

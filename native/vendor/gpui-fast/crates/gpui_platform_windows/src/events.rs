@@ -505,7 +505,13 @@ impl WindowsWindowInner {
     fn handle_paste_msg(self: &Rc<Self>) -> Option<isize> {
         let recipient = self.with_input_handler(|handler| crate::fast::input_target::recipient(handler))?;
         recipient.0?;
-        let item = read_from_clipboard()?;
+        // A recipient that names a target (a terminal pane) reads the clipboard's other formats itself, as its paste
+        // command does, so it gets an empty item for a clipboard without text (`fast::input_target`).
+        let item = match read_from_clipboard() {
+            Some(item) => item,
+            None if recipient.1.is_some() => ClipboardItem::new_string(String::new()),
+            None => return None,
+        };
 
         // WM_PASTE can be sent while App is mutably borrowed, so defer both the query and the edit
         // and check that the original field still has focus before pasting (`fast::input_target`:

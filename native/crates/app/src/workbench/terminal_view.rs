@@ -2038,7 +2038,13 @@ impl Workbench {
     /// terminal.clipboard.contribution.ts `paste`: the clipboard's text, else the path of the first resource copied to
     /// it when that is a file, else the empty string, which `_paste` still focuses the terminal for.
     fn paste_clipboard_into_terminal(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
-        let mut text = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
+        let text = cx.read_from_clipboard().and_then(|item| item.text());
+        self.paste_text_or_file_into_terminal(id, text, window, cx)
+    }
+
+    /// `paste` after reading the clipboard's text: else the first file copied to it, else the empty string.
+    fn paste_text_or_file_into_terminal(&mut self, id: u32, text: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        let mut text = text.unwrap_or_default();
         if text.is_empty()
             && let Some(path) = crate::clipboard::first_file_resource(cx)
         {
