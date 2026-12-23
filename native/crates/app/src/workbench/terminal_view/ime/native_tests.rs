@@ -338,20 +338,22 @@ fn a_terminal_composes_after_a_click_from_a_composing_field() {
     assert_eq!(outcome.received.concat(), composed, "Enter did not commit the terminal's composition exactly once: {outcome:?}");
 }
 
+/// What the paste check saw, without the clipboard's contents: they are the machine's and stay out of test output.
 #[derive(Debug, Default)]
 struct NativePaste {
     focused: bool,
-    /// Why the check did not paste: the clipboard's text holds a line break, which the multi-line warning, refused in
-    /// tests, would hold back.
-    refused: Option<String>,
-    /// The clipboard's text when the check ran, which the paste must give, else the copied file's path.
-    clipboard_text: String,
-    pasted: Vec<String>,
+    /// The clipboard's text holds a line break, which the multi-line warning, refused in tests, would hold back.
+    refused_line_break: bool,
+    /// Whether the clipboard held text, which the paste must give, else the copied file's path.
+    clipboard_had_text: bool,
+    pastes: usize,
+    /// The one paste was the clipboard's text, or the file's path when there was none.
+    matched: bool,
 }
 
 /// `WM_PASTE` to a terminal pane takes the Paste command's paste: the clipboard's text, else the first file copied in
 /// the Explorer (`code/file-list`). The check writes no clipboard: the machine's is read as it is, and the file list is
-/// the test pasteboard of `clipboard.rs`.
+/// the test pasteboard of `clipboard.rs`. It reports no clipboard contents, only whether the paste matched them.
 #[test]
 #[ignore = "Windows desktop session; sends WM_PASTE"]
 fn a_platform_paste_takes_the_terminal_paste_command_s_paste() {
@@ -372,19 +374,23 @@ fn a_platform_paste_takes_the_terminal_paste_command_s_paste() {
                 .map(|item| item.entries().iter().filter_map(|entry| if let gpui::ClipboardEntry::String(string) = entry { Some(string.text.clone()) } else { None }).collect())
                 .unwrap_or_default()
         });
+        let clipboard_had_text = !clipboard_text.is_empty();
         if clipboard_text.contains(['\n', '\r']) {
-            return NativePaste { focused: true, refused: Some("the clipboard's text holds a line break; copy one line, or nothing".into()), clipboard_text, ..NativePaste::default() };
+            return NativePaste { focused: true, refused_line_break: true, clipboard_had_text, ..NativePaste::default() };
         }
+        let expected = if clipboard_had_text { clipboard_text } else { path };
         let received = run.received[0].clone();
         paste_message(run.hwnd);
         wait_until(cx, run, |_, _| !received.borrow().is_empty()).await;
-        NativePaste { focused: true, refused: None, clipboard_text, pasted: received.take() }
+        let pasted = received.take();
+        NativePaste { focused: true, refused_line_break: false, clipboard_had_text, pastes: pasted.len(), matched: pasted == [expected] }
     });
     std::fs::remove_dir_all(&dir).unwrap();
     eprintln!("{outcome:?}");
     let outcome = outcome.expect("the terminal pane did not paint in time");
     assert!(outcome.focused, "the terminal did not take the focus");
-    assert_eq!(outcome.refused, None, "the check did not run");
-    let expected = if outcome.clipboard_text.is_empty() { path } else { outcome.clipboard_text.clone() };
-    assert_eq!(outcome.pasted, [expected], "WM_PASTE did not take the Paste command's paste: {outcome:?}");
+    assert!(!outcome.refused_line_break, "the clipboard's text holds a line break; copy one line, or nothing");
+    assert_eq!(outcome.pastes, 1, "WM_PASTE did not paste once: {outcome:?}");
+    let source = if outcome.clipboard_had_text { "the clipboard's text" } else { "the copied file's path" };
+    assert!(outcome.matched, "WM_PASTE did not paste {source}, as the Paste command does");
 }
