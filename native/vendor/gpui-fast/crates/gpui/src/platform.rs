@@ -2734,7 +2734,10 @@ pub trait InputHandler: 'static {
     /// a terminal view. A backend that keeps a native composition open across
     /// frames, or that defers an edit such as a paste, compares it together with
     /// the focus id, so text meant for one recipient does not reach the next.
-    /// `None` when the focus handle alone names the recipient.
+    /// `None` when the focus handle alone names the recipient. With a target,
+    /// a platform paste of a clipboard read as nothing still reaches
+    /// [`InputHandler::paste`], with an item of no entries, for a handler that
+    /// reads other formats itself; the default `paste` inserts nothing then.
     fn input_target(&self) -> Option<u128> {
         None
     }

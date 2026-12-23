@@ -16,8 +16,8 @@
 //!   handler, so the messages it sends reach none.
 //! - `WM_PASTE`, which `handle_paste_msg` defers: it pastes only if the handler
 //!   at delivery is the same recipient, target included. A recipient that names
-//!   a target reads the clipboard itself at delivery, in one read, as its own
-//!   paste command does, and gets an empty item.
+//!   a target gets an item even when the clipboard reads as nothing, one with no
+//!   entries, for a `paste` of its own that reads other formats.
 
 use std::cell::Cell;
 

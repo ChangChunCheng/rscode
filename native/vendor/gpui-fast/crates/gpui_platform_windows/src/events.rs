@@ -505,12 +505,13 @@ impl WindowsWindowInner {
     fn handle_paste_msg(self: &Rc<Self>) -> Option<isize> {
         let recipient = self.with_input_handler(|handler| crate::fast::input_target::recipient(handler))?;
         recipient.0?;
-        // A recipient that names a target (a terminal pane) reads the clipboard itself when the paste is delivered,
-        // text and files in one read, as its Paste command does, so it gets an empty item and no snapshot that could
-        // disagree with that read (`fast::input_target`).
-        let item = match recipient.1 {
-            Some(_) => ClipboardItem::new_string(String::new()),
-            None => read_from_clipboard()?,
+        // A recipient that names a target still gets the clipboard it can read, and one with no entries when it reads
+        // none (a clipboard of formats GPUI does not read, or one held open elsewhere), as its own `paste` may read
+        // the clipboard's other formats; the default `paste` inserts nothing for that item (`fast::input_target`).
+        let item = match read_from_clipboard() {
+            Some(item) => item,
+            None if recipient.1.is_some() => ClipboardItem { entries: Vec::new() },
+            None => return None,
         };
 
         // WM_PASTE can be sent while App is mutably borrowed, so defer both the query and the edit

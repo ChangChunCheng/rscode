@@ -265,8 +265,8 @@ impl InputHandler for TerminalIme {
     /// does (terminal.clipboard.contribution.ts `_paste`): the multi-line warning, then bracketed paste per
     /// `terminal.integrated.ignoreBracketedPasteMode`. Typed text refuses line breaks and sends no paste brackets.
     /// A platform paste (Windows `WM_PASTE`) is the Paste command's: the clipboard read when it is delivered, text then
-    /// the first copied file. The platform hands a terminal pane an empty item (gpui_platform_windows
-    /// `fast::input_target`), so the paste has one source.
+    /// the first copied file. The item, the platform's earlier snapshot (none at all for a clipboard of `code/file-list`
+    /// alone, gpui_platform_windows `fast::input_target`), is left unread, so the paste has the command's source.
     fn paste(&mut self, _: ClipboardItem, window: &mut Window, cx: &mut App) {
         let _ = self.workbench.update(cx, |workbench, cx| {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
