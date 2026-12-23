@@ -24,7 +24,10 @@ use std::cell::Cell;
 
 use gpui::{FocusId, PlatformInputHandler};
 use windows::Win32::{
-    System::DataExchange::GetClipboardSequenceNumber,
+    System::{
+        DataExchange::{GetClipboardSequenceNumber, IsClipboardFormatAvailable},
+        Ole::CF_UNICODETEXT,
+    },
     UI::Input::{
         Ime::{CPS_CANCEL, ImmNotifyIME, NI_COMPOSITIONSTR},
         KeyboardAndMouse::GetFocus,
@@ -80,6 +83,14 @@ pub(crate) fn clipboard_sequence() -> u32 {
     // SAFETY: `GetClipboardSequenceNumber` takes no arguments and only reads
     // the window station's counter; it needs no open clipboard.
     unsafe { GetClipboardSequenceNumber() }
+}
+
+/// Whether the clipboard holds text (Windows converts its other text formats
+/// to this one), read or not.
+pub(crate) fn clipboard_has_text() -> bool {
+    // SAFETY: `IsClipboardFormatAvailable` takes a format id and needs no open
+    // clipboard.
+    unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32) }.is_ok()
 }
 
 /// Whether a deferred paste may go on: one whose recipient reads the clipboard

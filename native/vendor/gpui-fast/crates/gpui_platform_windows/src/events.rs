@@ -506,16 +506,26 @@ impl WindowsWindowInner {
         let recipient = self.with_input_handler(|handler| crate::fast::input_target::recipient(handler))?;
         recipient.0?;
         // A recipient that names a target (a terminal pane) reads the clipboard's other formats itself, as its paste
-        // command does, so it gets an empty item for a clipboard without text, delivered only while the clipboard
-        // has not changed (`fast::input_target`).
-        let (item, asked) = match read_from_clipboard() {
-            Some(item) => (item, None),
-            None if recipient.1.is_some() => (
-                ClipboardItem::new_string(String::new()),
-                Some(crate::fast::input_target::clipboard_sequence()),
-            ),
+        // command does, so it gets an empty item for a clipboard without text. An item without text (none, an
+        // empty string, an image) leaves it to read the clipboard at delivery, so the paste goes on only while the
+        // clipboard has not changed (`fast::input_target`), counted from before this read.
+        let sequence = crate::fast::input_target::clipboard_sequence();
+        let item = read_from_clipboard();
+        // Text the clipboard holds but could not give (another program has it open): no paste, as for any handler,
+        // rather than the recipient's file fallback in place of the text.
+        if recipient.1.is_some()
+            && item.as_ref().is_none_or(|item| item.text().is_none())
+            && crate::fast::input_target::clipboard_has_text()
+        {
+            return None;
+        }
+        let item = match item {
+            Some(item) => item,
+            None if recipient.1.is_some() => ClipboardItem::new_string(String::new()),
             None => return None,
         };
+        let asked = (recipient.1.is_some() && item.text().is_none_or(|text| text.is_empty()))
+            .then_some(sequence);
 
         // WM_PASTE can be sent while App is mutably borrowed, so defer both the query and the edit
         // and check that the original field still has focus before pasting (`fast::input_target`:
