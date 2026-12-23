@@ -154,6 +154,10 @@ fn a_composition_stays_out_of_the_pane_a_click_moves_to() {
             }
             let Some((hwnd, scale, first_bounds, second_bounds)) = ready else {
                 *result.borrow_mut() = Some(Outcome::default());
+                // Closed before the run ends, while the platform's thread-locals live: a window left open gets
+                // messages as the test thread tears them down.
+                let _ = window.update(cx, |_, window, _| window.remove_window());
+                pause(cx, 300).await;
                 cx.update(|cx| cx.quit());
                 return;
             };
@@ -161,7 +165,7 @@ fn a_composition_stays_out_of_the_pane_a_click_moves_to() {
             pause(cx, 500).await;
             open_ime(hwnd);
             pause(cx, 300).await;
-            // ㄨˇ: 我, kept as the composition until Enter.
+            // ㄨˇ, its first candidate (五) kept as the composition until Enter.
             key(u16::from(b'J'));
             key(u16::from(b'3'));
             let (until, mut composed) = (deadline(), None);
@@ -187,6 +191,10 @@ fn a_composition_stays_out_of_the_pane_a_click_moves_to() {
             }
             let composing_at_end = composing(hwnd);
             *result.borrow_mut() = Some(Outcome { ready: true, composed, first_at_switch, second_active, composing_at_end, second: second_received.take() });
+            // Closed before the run ends, while the platform's thread-locals live: a window left open gets
+            // messages as the test thread tears them down.
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+            pause(cx, 300).await;
             cx.update(|cx| cx.quit());
         })
         .detach();
