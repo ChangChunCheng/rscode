@@ -17,7 +17,7 @@ use crate::commands::Outcome;
 use crate::editor::auto_closing::{self, AutoClose};
 use crate::editor::auto_indent::{AutoIndent, Strategy};
 use crate::editor::word_operations::{self, AutoClosing, WordClassifier, WordDelete};
-use crate::editor::{CaseTransform, ContentChanged, LineCommentKind, OpenEditor, Pasted, Selection, clipboard, commands, smart_select};
+use crate::editor::{CaseTransform, ContentChanged, LineCommentKind, OpenEditor, Pasted, Position, Selection, VerticalReveal, clipboard, commands, smart_select};
 
 type EditorCommand = fn(&mut OpenEditor) -> Option<ContentChanged>;
 
@@ -128,6 +128,38 @@ impl Workbench {
                 Outcome::done()
             });
         }
+        // coreCommands.ts `RevealLine`: scrolls the active editor to a 0-based `lineNumber` (number or numeric string)
+        // at `"top"`, `"center"`, `"bottom"`, or minimally (`Simple`), leaving cursors untouched (rscode#1227).
+        self.commands.register_with_constraints("revealLine", &[reveal_line_arguments], |workbench, args, _, cx| {
+            let Some(arg) = args.first() else {
+                return Outcome::error("revealLine requires an argument");
+            };
+            let Some(editor) = workbench.editors.active() else {
+                return Outcome::done();
+            };
+            let line = match arg.get("lineNumber") {
+                Some(Value::Number(number)) => number.as_f64().map_or(0, |n| n as i64),
+                Some(Value::String(text)) => parse_int_prefix(text),
+                _ => 0,
+            };
+            let last_line = editor.document().lines.len().saturating_sub(1);
+            let line = line.clamp(0, last_line as i64) as usize;
+            let last_col = crate::editor::cursor::line_len(&editor.document().lines, line);
+            let reveal = match arg.get("at").and_then(Value::as_str) {
+                Some("top") => VerticalReveal::Top,
+                Some("center") => VerticalReveal::Center,
+                Some("bottom") => VerticalReveal::Bottom,
+                _ => VerticalReveal::Simple,
+            };
+            if workbench.scroll_smoothly(cx, |editor, viewport| {
+                let left = editor.scroll.left;
+                editor.reveal_range(Position::new(line, 0), Position::new(line, last_col), reveal, viewport);
+                editor.scroll.left = left;
+            }) {
+                workbench.editor_scrolled(cx);
+            }
+            Outcome::done()
+        });
         for (id, command) in INDENTING_EDITOR_COMMANDS {
             self.commands.register(id, move |workbench, _, _, cx| {
                 if workbench.edit_blocked(false, cx) {
@@ -148,7 +180,8 @@ impl Workbench {
                     };
                     match direction {
                         Some(direction) => workbench.text_undo(direction, window, cx),
-                        None => workbench.run_on_active_editor(command, cx),
+                        // coreCommands.ts `SelectAll` sets the cursor states without a reveal (rscode#1687).
+                        None => workbench.run_on_active_editor_revealing(command, Reveal::Nothing, cx),
                     }
                 }
                 // The implementations' priorities: DOM input 1000, explorer 110, custom editor and notebook 105, webview 100.
@@ -637,10 +670,16 @@ impl Workbench {
 
     /// Runs an editor command, then tells the host and scrolls the cursor into view as a key press does.
     pub(super) fn run_on_active_editor(&mut self, command: impl FnOnce(&mut OpenEditor) -> Option<ContentChanged>, cx: &mut Context<Self>) -> Outcome {
+        self.run_on_active_editor_revealing(command, Reveal::All, cx)
+    }
+
+    /// `run_on_active_editor` with the reveal the command itself asks for: most commands reveal their cursors,
+    /// `editor.action.selectAll` does not.
+    fn run_on_active_editor_revealing(&mut self, command: impl FnOnce(&mut OpenEditor) -> Option<ContentChanged>, reveal: Reveal, cx: &mut Context<Self>) -> Outcome {
         let Some(editor) = self.editors.active_mut() else { return Outcome::done() };
         let selections_before = editor.selections.clone();
         let change = command(editor);
-        self.editor_command_ran(change, selections_before, cx)
+        self.editor_command_ran_revealing(change, selections_before, reveal, cx)
     }
 
     /// Runs an editor command that indents by the language's rules, with `editor.autoIndent` and the auto-closing
@@ -676,10 +715,14 @@ impl Workbench {
     }
 
     fn editor_command_ran(&mut self, change: Option<ContentChanged>, selections_before: Vec<Selection>, cx: &mut Context<Self>) -> Outcome {
+        self.editor_command_ran_revealing(change, selections_before, Reveal::All, cx)
+    }
+
+    fn editor_command_ran_revealing(&mut self, change: Option<ContentChanged>, selections_before: Vec<Selection>, reveal: Reveal, cx: &mut Context<Self>) -> Outcome {
         let moved = self.editors.active().is_some_and(|editor| editor.selections != selections_before);
         self.marked_text = None;
         let source = change.as_ref().map_or("keyboard", |change| edit_source(&change.reason));
-        self.editor_content_changed(change, Cursor { moved, source, reveal: Reveal::All }, cx);
+        self.editor_content_changed(change, Cursor { moved, source, reveal }, cx);
         Outcome::Ready(Ok(Value::Null))
     }
 
@@ -769,6 +812,32 @@ fn folding_arguments(args: &Value) -> bool {
     let Some(args) = args.as_object() else { return false };
     let wrong = |key: &str, right: fn(&Value) -> bool| args.get(key).is_some_and(|value| !right(value));
     !wrong("levels", Value::is_number) && !wrong("direction", Value::is_string) && !wrong("selectionLines", |lines| lines.as_array().is_some_and(|lines| lines.iter().all(Value::is_number)))
+}
+
+/// coreCommands.ts `isRevealLineArgs`: an object with a number or string `lineNumber`, and an optional string `at`.
+fn reveal_line_arguments(args: &Value) -> bool {
+    let Some(args) = args.as_object() else { return false };
+    args.get("lineNumber").is_some_and(|line| line.is_number() || line.is_string()) && args.get("at").is_none_or(Value::is_string)
+}
+
+/// Leading integer prefix of `text`, matching JavaScript's `parseInt` in `coreCommands.ts::RevealLine` (base 16
+/// after `0x`/`0X`, else base 10) with saturating overflow so large positive prefixes still clamp to the last line.
+fn parse_int_prefix(text: &str) -> i64 {
+    let trimmed = text.trim_start_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{FEFF}');
+    let negative = trimmed.starts_with('-');
+    let sign = (negative || trimmed.starts_with('+')) as usize;
+    let body = &trimmed[sign..];
+    let (radix, rest) = match body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        Some(hex) if hex.starts_with(|c: char| c.is_ascii_hexdigit()) => (16, hex),
+        _ => (10, body),
+    };
+    let digits = rest.find(|c: char| !c.is_digit(radix)).unwrap_or(rest.len());
+    if digits == 0 {
+        return 0;
+    }
+    let prefix = &rest[..digits];
+    let parsed = if negative { format!("-{prefix}") } else { prefix.to_owned() };
+    i64::from_str_radix(&parsed, radix).unwrap_or(if negative { i64::MIN } else { i64::MAX })
 }
 
 #[cfg(test)]

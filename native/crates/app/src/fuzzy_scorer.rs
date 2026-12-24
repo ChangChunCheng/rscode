@@ -1,6 +1,7 @@
 //! base/common/fuzzyScorer.ts: the Quick Open scorer of labels, descriptions and file paths. Offsets
 //! count chars where upstream counts UTF-16 units; both agree outside the astral planes.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
@@ -16,33 +17,76 @@ const MULTIPLE_QUERY_VALUES_SEPARATOR: char = ' ';
 /// `FuzzyScore`: the score and the matched target positions in ascending order.
 pub type FuzzyScore = (i32, Vec<usize>);
 
-pub fn score_fuzzy(target: &str, query: &str, query_lower: &str, allow_non_contiguous_matches: bool) -> FuzzyScore {
-    if target.is_empty() || query.is_empty() {
-        return (NO_MATCH, vec![]);
-    }
-    let target: Vec<char> = target.chars().collect();
-    let query: Vec<char> = query.chars().collect();
-    let query_lower: Vec<char> = query_lower.chars().collect();
-    if target.len() < query.len() {
-        return (NO_MATCH, vec![]);
-    }
-    let target_lower = lower_chars(&target);
-    do_score_fuzzy(&query, &query_lower, &target, &target_lower, allow_non_contiguous_matches)
+/// What `score_fuzzy` works in, kept per thread: Quick Open scores every file of the workspace on each key.
+#[derive(Default)]
+struct Buffers {
+    query: Vec<char>,
+    query_lower: Vec<char>,
+    target: Vec<char>,
+    target_lower: Vec<char>,
+    scores: Vec<i32>,
+    matches: Vec<i32>,
 }
 
-fn do_score_fuzzy(query: &[char], query_lower: &[char], target: &[char], target_lower: &[char], allow_non_contiguous_matches: bool) -> FuzzyScore {
+thread_local! {
+    static BUFFERS: RefCell<Buffers> = RefCell::default();
+}
+
+pub fn score_fuzzy(target: &str, query: &str, query_lower: &str, allow_non_contiguous_matches: bool) -> FuzzyScore {
+    if target.is_empty() || query.is_empty() || (target.is_ascii() && !ascii_target_has_chars_in_order(target, query, query_lower)) {
+        return (NO_MATCH, vec![]);
+    }
+    BUFFERS.with_borrow_mut(|buffers| {
+        refill(&mut buffers.target, target.chars());
+        refill(&mut buffers.query, query.chars());
+        if buffers.target.len() < buffers.query.len() {
+            return (NO_MATCH, vec![]);
+        }
+        refill(&mut buffers.query_lower, query_lower.chars());
+        refill(&mut buffers.target_lower, buffers.target.iter().copied().map(lower_char));
+        do_score_fuzzy(buffers, allow_non_contiguous_matches)
+    })
+}
+
+/// Whether a score above 0 is possible. The matrix reads one lowercase char per query char, and `query_lower` can have
+/// more: "İ" lowercases to two.
+fn ascii_target_has_chars_in_order(target: &str, query: &str, query_lower: &str) -> bool {
+    let mut target = target.bytes();
+    query.chars().zip(query_lower.chars()).all(|(_, query_char)| target.any(|byte| consider_as_equal(query_char, byte.to_ascii_lowercase().into())))
+}
+
+fn refill<T>(buffer: &mut Vec<T>, values: impl Iterator<Item = T>) {
+    buffer.clear();
+    buffer.extend(values);
+}
+
+fn do_score_fuzzy(buffers: &mut Buffers, allow_non_contiguous_matches: bool) -> FuzzyScore {
+    let Buffers { query, query_lower, target, target_lower, scores, matches } = buffers;
     let query_length = query.len();
     let target_length = target.len();
-    let mut scores = vec![0i32; query_length * target_length];
-    let mut matches = vec![0i32; query_length * target_length];
+    scores.clear();
+    scores.resize(query_length * target_length, 0);
+    matches.clear();
+    matches.resize(query_length * target_length, 0);
 
     // Rows are query chars, columns target chars; each cell keeps the best score so far and the
-    // length of the consecutive match ending there.
+    // length of the consecutive match ending there. A row starts at the first column its char can
+    // match in, right of where the row above starts: the cells before it stay 0.
+    let mut first_column = 0;
     for query_index in 0..query_length {
+        let Some(offset) = target_lower[first_column..].iter().position(|c| consider_as_equal(query_lower[query_index], *c)) else {
+            return (NO_MATCH, vec![]);
+        };
+        let start = first_column + offset;
+        first_column = start + 1;
         let query_index_offset = query_index * target_length;
-        for target_index in 0..target_length {
+        for target_index in start..target_length {
             let current_index = query_index_offset + target_index;
             let left_score = if target_index > 0 { scores[current_index - 1] } else { 0 };
+            if !consider_as_equal(query_lower[query_index], target_lower[target_index]) {
+                scores[current_index] = left_score;
+                continue;
+            }
             let diag_index = (query_index > 0 && target_index > 0).then(|| current_index - target_length - 1);
             let diag_score = diag_index.map_or(0, |index| scores[index]);
             let matches_sequence_length = diag_index.map_or(0, |index| matches[index]);
@@ -144,7 +188,7 @@ pub fn score_fuzzy2(target: &str, query: &PreparedQuery, pattern_start: usize, w
 }
 
 fn do_score_fuzzy2_single(target: &str, query: &PreparedQueryPiece, pattern_start: usize, word_start: usize) -> FuzzyScore2 {
-    let target_lower: String = lower_chars(&target.chars().collect::<Vec<_>>()).into_iter().collect();
+    let target_lower: String = target.chars().map(lower_char).collect();
     let options = FuzzyScoreOptions { first_match_can_be_weak: true, boost_full_match: true };
     match filters::fuzzy_score(&query.normalized, &query.normalized_lowercase, pattern_start, target, &target_lower, word_start, options) {
         Some(score) => (Some(score.score), filters::create_matches(Some(&score))),
@@ -422,6 +466,8 @@ fn compare_by_match_length(matches_a: Option<&[std::ops::Range<usize>]>, matches
     }
 }
 
+/// `fallbackCompare`, but a label or description that differs only in case, which `compare_anything` finds equal, goes
+/// on to the next comparison. Upstream stops there, which is no total order, and Rust's sorts may panic on one.
 fn fallback_compare(item_a: &ScorerItem, item_b: &ScorerItem, query: &PreparedQuery) -> Ordering {
     let description_length = |item: &ScorerItem| item.description.map_or(0, |description| description.chars().count());
     let length_a = item_a.label.chars().count() + description_length(item_a);
@@ -440,12 +486,19 @@ fn fallback_compare(item_a: &ScorerItem, item_b: &ScorerItem, query: &PreparedQu
     }
 
     let look_for = &query.piece.normalized;
-    if item_a.label != item_b.label {
-        return filters::compare_anything(item_a.label, item_b.label, look_for);
+    // Equal for `compare_anything`, found without its lowercase copies.
+    if !item_a.label.eq_ignore_ascii_case(item_b.label) {
+        let compared_by_label = filters::compare_anything(item_a.label, item_b.label, look_for);
+        if compared_by_label != Ordering::Equal {
+            return compared_by_label;
+        }
     }
     if let (Some(description_a), Some(description_b)) = (item_a.description.filter(|d| !d.is_empty()), item_b.description.filter(|d| !d.is_empty())) {
-        if description_a != description_b {
-            return filters::compare_anything(description_a, description_b, look_for);
+        if !description_a.eq_ignore_ascii_case(description_b) {
+            let compared_by_description = filters::compare_anything(description_a, description_b, look_for);
+            if compared_by_description != Ordering::Equal {
+                return compared_by_description;
+            }
         }
     }
     if let (Some(path_a), Some(path_b)) = (path_a, path_b) {
@@ -519,8 +572,8 @@ pub(crate) fn is_js_whitespace(c: char) -> bool {
     (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
 }
 
-fn lower_chars(chars: &[char]) -> Vec<char> {
-    chars.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)).collect()
+fn lower_char(c: char) -> char {
+    if c.is_ascii() { c.to_ascii_lowercase() } else { c.to_lowercase().next().unwrap_or(c) }
 }
 
 fn equals_ignore_case(a: &str, b: &str) -> bool {

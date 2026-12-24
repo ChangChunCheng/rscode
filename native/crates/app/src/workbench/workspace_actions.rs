@@ -498,7 +498,9 @@ fn recent_pick(entry: &Value, handle: i64, current: Option<&Path>) -> Item {
         handle,
         label: name,
         description: Some(parent),
-        file_icon: (kind == Some(RecentKind::File)).then_some(path),
+        folder_icon: kind == Some(RecentKind::Folder),
+        root_folder_icon: kind == Some(RecentKind::Workspace),
+        file_icon: Some(path),
         buttons: vec![button],
         ..Item::default()
     }
